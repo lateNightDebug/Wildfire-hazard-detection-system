@@ -18,11 +18,16 @@ Two DeepForest 2.1.0 quirks are handled here:
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import os
+import tempfile
+from pathlib import Path
 from typing import Callable, Optional
 
 from .config import Settings
 from .device import pick_device
+from .gps import downscale_factor, ground_sample_distance_cm
 from .types import Detection
 
 ProgressFn = Optional[Callable[[str], None]]
@@ -136,18 +141,106 @@ class DeepForestDeadTreeDetector:
             )
 
     # ------------------------------------------------------------------ predict
-    def _predict_tile(self, image_path: str):
+    def _predict_tile(self, image_path: str, crop_model=None):
+        """Tiled crown detection. `crop_model` opts into DeepForest classifying
+        every crown it finds - the slow path, kept only as a fallback."""
         m = self._model
         s = self.settings
         kwargs = dict(patch_size=s.df_patch_size, patch_overlap=s.df_patch_overlap)
-        if self._crop is not None:
-            kwargs["crop_model"] = self._crop
+        if crop_model is not None:
+            kwargs["crop_model"] = crop_model
         sig = set(inspect.signature(m.predict_tile).parameters)
         if "path" in sig:
             return m.predict_tile(path=image_path, **kwargs)
         if "raster_path" in sig:
             return m.predict_tile(raster_path=image_path, **kwargs)
         return m.predict_tile(image_path, **kwargs)
+
+    @contextlib.contextmanager
+    def _at_training_scale(self, image_path: str):
+        """Yield (path, box_scale): the frame resampled toward the scale the
+        crown model was trained at, and the factor that returns boxes to native
+        pixels.
+
+        A detector is only valid at the scale it learned. DeepForest learned
+        crowns on NEON imagery near 10 cm/px; a DJI L2 at 53 m records 1.4 cm/px,
+        7x finer, so a whole crown no longer looks like a crown - it fills the
+        frame, and the shapes that DO match a crown at that magnification are
+        single branches, shrubs and patches of dead grass. Measured on one real
+        frame: 70 "dead trees" whose MEDIAN width was 0.9 m of ground, boxes
+        sitting on grass and shadow. Resampled to 4.3 cm/px the same detector
+        returned 9 detections at 2.3 m median, and the ground false positives
+        were gone.
+
+        Yields the original path unchanged when the EXIF cannot give a GSD (any
+        non-DJI camera, or a frame with no RelativeAltitude), because guessing a
+        scale is worse than running at the one the operator actually flew.
+        """
+        target = getattr(self.settings, "df_target_gsd_cm", 0) or 0
+        factor = downscale_factor(image_path, target)
+        if factor == 1.0:
+            yield str(image_path), 1.0
+            return
+        gsd = ground_sample_distance_cm(image_path)
+
+        from PIL import Image as PILImage
+
+        try:
+            # ignore_cleanup_errors because Windows refuses to delete a file
+            # something still holds open, and GDAL/rasterio are famous for it.
+            # A leaked temp folder is a far better outcome than a PermissionError
+            # taking down the detection of an otherwise fine image.
+            with tempfile.TemporaryDirectory(prefix="wildfire_gsd_",
+                                             ignore_cleanup_errors=True) as tmp:
+                with PILImage.open(image_path) as im:
+                    im = im.convert("RGB")
+                    width, height = im.size
+                    small = im.resize((max(1, round(width / factor)),
+                                       max(1, round(height / factor))),
+                                      PILImage.LANCZOS)
+                # The crop model re-reads crops from disk, so this has to be a
+                # real file rather than an array handed to predict_tile.
+                out = Path(tmp) / (Path(image_path).stem + ".jpg")
+                small.save(out, "JPEG", quality=92)
+                self._say(f"[deadtree] {gsd:.1f} cm/px -> resampled to "
+                          f"{gsd * factor:.1f} cm/px for the crown model")
+                yield str(out), width / small.size[0]
+        except Exception as e:
+            self._say(f"[deadtree] could not resample ({type(e).__name__}: {e}); "
+                      "running at native scale.")
+            yield str(image_path), 1.0
+
+    def _classify(self, crowns, image_path: str):
+        """Alive/dead classify a crown frame; None if this DeepForest cannot.
+
+        `predict_tile(crop_model=...)` classifies EVERY crown it found, and the
+        caller then discards everything below conf_threshold. Measured on a
+        5280x3956 DJI L2 frame: 1,406 crowns found, 270 (19%) above the
+        threshold - so about 17 of the 44 seconds went into classifying trees
+        the run would never report. The classifier runs per crown, so dropping
+        one first cannot change the verdict on any other: filtering first is the
+        same answer for 39% less work (43.6 s -> 26.8 s, 70 detections either
+        way).
+
+        This calls the private helper that `predict_tile` itself calls. If a
+        future DeepForest moves it, say so and return None - the caller falls
+        back to the slow path, because a slow run beats no dead-tree detection.
+        """
+        try:
+            from deepforest import predict as df_predict
+
+            wrapper = getattr(df_predict, "_crop_models_wrapper_", None)
+            if wrapper is None:
+                self._say("[deadtree] this deepforest has no _crop_models_wrapper_; "
+                          "classifying every crown instead.")
+                return None
+            frame = crowns.copy()
+            frame.root_dir = os.path.dirname(str(image_path))
+            return wrapper(self._crop, self._model.trainer, frame)
+        except Exception as e:
+            self._say(f"[deadtree] two-stage classify failed ({type(e).__name__}: {e}); "
+                      "classifying every crown instead.")
+            return None
 
     @staticmethod
     def _bbox(row):
@@ -165,11 +258,26 @@ class DeepForestDeadTreeDetector:
         if self._model is None or self._crop is None:
             return []
 
-        df = self._predict_tile(str(image))
+        s = self.settings
+
+        # Two calls on purpose: find the crowns, drop the ones this run would
+        # discard anyway, and only then pay the alive/dead classifier. See
+        # _classify for the measurement. The fallback re-runs the tiling, which
+        # is slower than never having split - acceptable for a path that only
+        # fires if DeepForest moves the helper, and it announces itself.
+        with self._at_training_scale(str(image)) as (src, box_scale):
+            crowns = self._predict_tile(src)
+            df = None
+            if crowns is not None and len(crowns) and "score" in crowns.columns:
+                keep = crowns[crowns["score"] >= s.conf_threshold]
+                if len(keep) == 0:
+                    return []  # nothing clears the threshold; nothing to classify
+                df = self._classify(keep, src)
+            if df is None:
+                df = self._predict_tile(src, crop_model=self._crop)
         if df is None or len(df) == 0 or "cropmodel_label" not in df.columns:
             return []
 
-        s = self.settings
         dead_label = s.df_dead_label.lower()
         detections: list[Detection] = []
         for _, row in df.iterrows():
@@ -181,6 +289,8 @@ class DeepForestDeadTreeDetector:
             box = self._bbox(row)
             if box is None:
                 continue
+            if box_scale != 1.0:  # resampled frame -> native pixel coordinates
+                box = tuple(v * box_scale for v in box)
             score = float(row.get("cropmodel_score", crown_score) or crown_score)
             detections.append(
                 Detection(cls_name="dead_tree", display="Dead Tree", score=score, xyxy=box)

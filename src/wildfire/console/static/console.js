@@ -38,7 +38,43 @@ const KIND = {
     label: "Dead Tree", color: "#D9CDB0", text: "#8a7c5c", on: "#5a5346",
     icon: "M12 21V7m0 4 3.5-3.5M12 13l-3.6-3.6M12 9 9 6M12 7l3-3",
   },
+  /* No colour reaches 3:1 luminance contrast against all three above (slate
+     is dark, bone is light, and the band between is too narrow from both
+     sides), so sky blue is separated by HUE: under simulated deuteranopia and
+     protanopia its nearest neighbour is dE 40+ away, wider than flame/bone
+     (30.1). The icon - a log lying diagonally with its cut end showing - keeps
+     colour from being the only channel. */
+  fallen: {
+    label: "Fallen Tree", color: "#29B6F6", text: "#0277BD", on: "#06324d",
+    icon: "M3.2 17.4 15.6 5.9a2.3 2.3 0 0 1 3.3.1 2.3 2.3 0 0 1-.1 3.3L6.4 20.8a2.3 2.3 0 0 1-3.3-.1 2.3 2.3 0 0 1 .1-3.3z",
+  },
 };
+/* Display label (as the API sends it) -> KIND key. Pages used to inline
+   `k === "Flame" ? "flame" : k === "Smoke" ? "smoke" : "deadtree"`, which
+   silently filed every new type under dead tree. */
+const KIND_BY_LABEL = { "Flame": "flame", "Smoke": "smoke", "Dead Tree": "deadtree", "Fallen Tree": "fallen" };
+const kindForLabel = label => KIND_BY_LABEL[label] || "deadtree";
+/* A site can hold several hazard types; it is shown if ANY of them passes the
+   pin filter. Its pin colour is still the most critical type there. */
+const siteKinds = s => ((s.kinds && s.kinds.length) ? s.kinds : [s.kind]).map(k => kindKey(k));
+/* The type a pin shows under the current filter: the most critical of its types
+   that is switched on. Colouring by the most critical type overall meant that
+   with only "Fallen Tree" selected, every site holding dead trees as well stayed
+   bone-coloured - the filter showed fallen-tree sites dressed as something else. */
+function shownKind(s, active) {
+  const kinds = siteKinds(s);   // most critical first, as data.map_data sorts them
+  return kinds.find(k => !active || active.has(k)) || kinds[0];
+}
+/* Re-dress existing Leaflet markers for a filter, in place: icon pins get a new
+   icon, the canvas circles used past MARKER_ICON_LIMIT get a new fill. */
+function recolorSiteMarkers(leaf, sites, active) {
+  sites.forEach((s, i) => {
+    const kind = shownKind(s, active);
+    const m = leaf.markers[i];
+    if (leaf.useIcons) m.setIcon(siteDivIcon({ ...s, kind }));
+    else m.setStyle({ fillColor: KIND[kind].color });
+  });
+}
 const kindOf = s => KIND[s.kind] || KIND.deadtree;
 const kindKey = k => (KIND[k] ? k : "deadtree");
 
@@ -113,6 +149,17 @@ function sevBadge(sev) {
   return `<span class="badge ${sev}">${SEV[sev].label}</span>`;
 }
 
+/* A run made by an older detector than this one. Its counts were taken under
+   different rules (gen 1 called ~70 "dead trees" per frame where gen 2 finds
+   ~20), so its severity is graded on thresholds that no longer fit it. Shown
+   beside the badge rather than replacing it: the run is still the record of
+   what was seen on that flight. */
+function staleChip(s) {
+  if (!s || !s.detector_stale) return "";
+  return '<span class="badge stale" title="Made by an older detector: its counts are not comparable '
+    + 'with newer scans and its severity may be overstated. Re-detect from the scan page.">OLDER DETECTOR</span>';
+}
+
 /* A run's badge is its WORST frame. On its own that reads as a verdict on the
    whole flight: a 58-image run with flame in 6 frames showed "HIGH" while 44 of
    its frames were medium or low. These two render the rest of the picture. */
@@ -146,10 +193,88 @@ function countsLine(counts) {
   return parts.length ? parts.join(" · ") : "no detections";
 }
 
-function toast(msg, ms = 5000) {
+/* ------------------------------------------------ leaving with unsaved work
+   A page holding unsaved work sets window.WF_LEAVE_GUARD to a function that
+   returns a warning, or "" while there is nothing to lose. Every in-app way out
+   goes through wfNavigate: nav tabs and other links (caught below), the
+   d/s/r/m/p/e keys, and code that changes location. The browser's own
+   beforeunload dialog is kept for browser mode, but WebView2 and WKWebView do
+   not reliably show it, so it cannot be the only line of defence. */
+function wfNavigate(href) {
+  const warning = window.WF_LEAVE_GUARD ? window.WF_LEAVE_GUARD() : "";
+  if (!warning) { location.href = href; return; }
+  wfConfirm(warning, { ok: "Leave without saving", cancel: "Stay on this page", danger: true })
+    .then(leave => {
+      if (!leave) return;
+      window.WF_LEAVE_GUARD = null;   // or beforeunload would ask a second time
+      location.href = href;
+    });
+}
+
+document.addEventListener("click", e => {
+  if (!window.WF_LEAVE_GUARD || e.defaultPrevented) return;
+  const a = e.target.closest && e.target.closest("a[href]");
+  if (!a || a.target === "_blank" || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const url = new URL(a.getAttribute("href"), location.href);
+  if (url.origin !== location.origin) return;
+  if (url.pathname === location.pathname && url.search === location.search) return;
+  if (!window.WF_LEAVE_GUARD()) return;
+  e.preventDefault();
+  wfNavigate(url.href);
+}, true);
+
+window.addEventListener("beforeunload", e => {
+  const warning = window.WF_LEAVE_GUARD ? window.WF_LEAVE_GUARD() : "";
+  if (warning) { e.preventDefault(); e.returnValue = warning; }
+});
+
+/* An in-page confirmation, resolving true or false. Not window.confirm: native
+   dialogs are unreliable inside the desktop webviews. Escape and the backdrop
+   cancel; the safe choice holds focus, so Enter never confirms a destructive
+   action by accident. */
+function wfConfirm(message, { ok = "OK", cancel = "Cancel", danger = false } = {}) {
+  return new Promise(resolve => {
+    const back = document.createElement("div");
+    back.className = "wf-modal-back";
+    back.innerHTML = `
+      <div class="wf-modal" role="alertdialog" aria-modal="true" aria-labelledby="wf-modal-msg">
+        <div id="wf-modal-msg" class="wf-modal-msg">${esc(message)}</div>
+        <div class="wf-modal-actions">
+          <button type="button" class="btn-quiet" data-a="cancel">${esc(cancel)}</button>
+          <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" data-a="ok">${esc(ok)}</button>
+        </div>
+      </div>`;
+    const done = value => {
+      document.removeEventListener("keydown", onKey, true);
+      back.remove();
+      resolve(value);
+    };
+    const onKey = e => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    back.addEventListener("click", e => {
+      if (e.target === back) return done(false);
+      const b = e.target.closest("[data-a]");
+      if (b) done(b.dataset.a === "ok");
+    });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(back);
+    back.querySelector('[data-a="cancel"]').focus();
+  });
+}
+
+function toast(msg, ms = 5000, link = null) {
   const t = document.createElement("div");
   t.className = "toast";
   t.textContent = msg;
+  if (link) {
+    const a = document.createElement("a");
+    a.className = "toast-link";
+    a.href = link.href;
+    a.textContent = link.text;
+    a.addEventListener("click", e => { e.preventDefault(); wfNavigate(link.href); });
+    t.appendChild(a);
+  }
   document.body.appendChild(t);
   setTimeout(() => t.remove(), ms);
 }
@@ -200,8 +325,11 @@ document.addEventListener("keydown", e => {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return; 
   // fix to the issue of typing causing it to trigger and steal you to another tab mid type
   if (document.activeElement?.isContentEditable) return;
+  // a page in the middle of something keyboard-heavy (box review) opts out, so
+  // a stray letter cannot throw the operator onto another page mid-review
+  if (window.WF_SUPPRESS_NAV_KEYS) return;
   const href = NAV_KEYS[e.key.toLowerCase()];
-  if (href) location.href = href;
+  if (href) wfNavigate(href);
 });
   const logo = BRANDING.logo_url
     ? `<img src="${esc(BRANDING.logo_url)}" alt="logo" style="height:32px; width:auto; border-radius:6px;">`
@@ -223,12 +351,119 @@ document.addEventListener("keydown", e => {
       ${tab("settings", "Settings", "/settings", "e")}
     </div>
     <div class="nav-right">
+      <a class="job-pill" id="job-pill" href="/scans" hidden></a>
+      <button type="button" class="nav-help" title="Keyboard shortcuts (press ?)"
+              aria-label="Keyboard shortcuts" onclick="wfShowShortcuts()">?</button>
       <div class="live" id="live-status" title="Detection and reports always run on this machine.">
         <span class="live-dot"></span><span class="mono">Local</span>
       </div>
     </div>`;
   refreshStatus();
+  pollJobs();
 }
+
+/* ------------------------------------------------------------- job progress
+   Detection used to be visible only on the Scans page, which the operator
+   leaves for the 20 minutes a flight takes. Every page's header now carries a
+   pill with progress and time left, and the page says when a job ends - even
+   one that ended while another page was open (the ids seen running are kept for
+   the tab's session). The desktop window adds a system notification. */
+const JOBS_SEEN = "wf.jobsSeen", JOBS_TOLD = "wf.jobsTold";
+let _jobPoll = null;
+
+function _sessionSet(key) {
+  try { return new Set(JSON.parse(sessionStorage.getItem(key) || "[]")); } catch (e) { return new Set(); }
+}
+function _sessionSave(key, set) {
+  try { sessionStorage.setItem(key, JSON.stringify([...set].slice(-50))); } catch (e) { /* private mode */ }
+}
+
+function fmtDuration(s) {
+  if (s == null) return "";
+  if (s < 60) return "under a minute";
+  const m = Math.round(s / 60);
+  if (m < 60) return `about ${m} min`;
+  return `about ${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+function jobProgressText(j) {
+  if (!j.total || !j.done) return "Detection starting\u2026";
+  const left = j.eta_s != null ? ` \u00b7 ${fmtDuration(j.eta_s)} left` : "";
+  return `Detecting ${j.done}/${j.total}${left}`;
+}
+
+async function pollJobs() {
+  clearTimeout(_jobPoll);
+  let jobs = [];
+  try { jobs = (await api("/api/jobs")).jobs || []; } catch (e) { /* server restarting */ }
+  const active = jobs.filter(j => j.state === "queued" || j.state === "running");
+  const seen = _sessionSet(JOBS_SEEN), told = _sessionSet(JOBS_TOLD);
+  active.forEach(j => seen.add(j.id));
+
+  const pill = document.getElementById("job-pill");
+  if (pill) {
+    pill.hidden = !active.length;
+    if (active.length) {
+      const j = active[0];
+      const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
+      pill.innerHTML = `<span class="job-pill-bar"><span style="width:${pct}%;"></span></span>`
+        + `<span>${esc(jobProgressText(j))}${active.length > 1 ? ` \u00b7 +${active.length - 1} queued` : ""}</span>`;
+      pill.title = "Open the Scans page";
+    }
+  }
+  for (const j of jobs) {
+    if (!j.finished || !seen.has(j.id) || told.has(j.id)) continue;
+    told.add(j.id);
+    if (j.state === "done") {
+      toast(`Detection finished: ${j.title || j.id}. `, 12000, { href: `/scans/${encodeURIComponent(j.id)}`, text: "Open" });
+    } else {
+      toast(`Detection failed: ${j.error || j.id}`, 12000);
+    }
+  }
+  _sessionSave(JOBS_SEEN, seen); _sessionSave(JOBS_TOLD, told);
+  // setTimeout, not requestAnimationFrame: it must keep running in a background tab
+  _jobPoll = setTimeout(pollJobs, active.length ? 3000 : 15000);
+}
+
+/* ------------------------------------------------------------- shortcuts
+   One sheet for the whole console, opened with ? on any page. A page adds its
+   own keys by setting window.WF_PAGE_SHORTCUTS to a list of
+   { title, keys: [[key, what], ...] } sections; the page letters come last. */
+function wfShowShortcuts() {
+  if (document.querySelector(".wf-modal-back")) return;
+  const off = window.WF_SUPPRESS_NAV_KEYS ? " (off while reviewing boxes)" : "";
+  const sections = [...(window.WF_PAGE_SHORTCUTS || []), {
+    title: "Anywhere" + off,
+    keys: [["D", "Dashboard"], ["S", "Scans"], ["R", "Review"], ["M", "Map"],
+           ["P", "Reports"], ["E", "Settings"], ["?", "Show this list"]],
+  }];
+  const keyHtml = k => k.split(" / ").map(x => `<span class="kbd">${x}</span>`).join(" / ");
+  const back = document.createElement("div");
+  back.className = "wf-modal-back";
+  back.innerHTML = `<div class="wf-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts"
+      style="width:min(520px, 100%); max-height:86vh; overflow-y:auto;">
+      <div style="font-size:15px; font-weight:600;">Keyboard shortcuts</div>
+      ${sections.map(sec => `<div class="shortcut-title">${esc(sec.title)}</div>
+        <div class="shortcut-sheet">${sec.keys.map(([k, what]) =>
+          `<span>${keyHtml(k)}</span><span>${what}</span>`).join("")}</div>`).join("")}
+      <div class="wf-modal-actions"><button type="button" class="btn btn-primary" data-close>Close</button></div>
+    </div>`;
+  const close = () => { back.remove(); document.removeEventListener("keydown", onKey, true); };
+  const onKey = e => { if (e.key === "Escape" || e.key === "?") { e.preventDefault(); e.stopPropagation(); close(); } };
+  back.addEventListener("click", e => { if (e.target === back || e.target.closest("[data-close]")) close(); });
+  document.addEventListener("keydown", onKey, true);
+  document.body.appendChild(back);
+  back.querySelector("[data-close]").focus();
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key !== "?" || e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+  if (document.querySelector(".wf-modal-back")) return;
+  e.preventDefault();
+  wfShowShortcuts();
+});
 
 /* The chip used to read "Local - Offline" no matter what, which stopped being
    true once cloud sync landed: a run could be uploading and the header still
@@ -343,6 +578,41 @@ function fmtCoord(lat, lon) {
    physical location; opening it should show the frames taken there, not all 58
    images of the flight that happened to include it. Sites can span runs, so
    members are grouped by run and each run gets its own link. */
+/* One date format across the console: "Nov 5, 2026 · 21:58". The pages used
+   three - "2026-11-05 · 21:58:18", "Nov 05, 2026" and raw EXIF
+   "2025:05:02 14:52:30" - sometimes two on one screen. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function fmtWhen(iso, { seconds = false } = {}) {
+  const m = /^(\d{4})[-:](\d{2})[-:](\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(iso || ""));
+  if (!m) return String(iso || "");
+  const [, y, mo, d, hh, mm, ss] = m;
+  return `${MONTHS[+mo - 1]} ${+d}, ${y} \u00b7 ${hh}:${mm}${seconds && ss ? ":" + ss : ""}`;
+}
+const fmtExif = ts => fmtWhen(ts, { seconds: true });   // EXIF "YYYY:MM:DD HH:MM:SS"
+
+/* "1 photo" / "12 photos". Copy like "1 images" is the kind of thing that makes
+   a tool read as unfinished, and it was in four places. */
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+/* How a run is named on every page: the flight's title in front, the folder id
+   small behind it for anyone who needs the exact run. Titles come from the
+   photos' capture time unless the operator renamed the run. */
+function runLabel(s, { size = 13, link = false } = {}) {
+  const title = esc(s.title || s.id || s.run_id || "");
+  const id = esc(s.id || s.run_id || "");
+  // A name the operator chose no longer says when the flight was, so the date
+  // moves into the small line instead of being lost.
+  const sub = s.title_custom && s.flown_date ? `${esc(s.flown_date)} \u00b7 ${id}` : id;
+  const href = `/scans/${encodeURIComponent(s.id || s.run_id)}`;
+  const head = link
+    ? `<a href="${href}" class="run-title" style="font-size:${size}px;">${title}</a>`
+    : `<span class="run-title" style="font-size:${size}px;">${title}</span>`;
+  return `<span class="run-label" title="${title}">${head}<span class="run-id" title="${id}">${sub}</span></span>`;
+}
+
+/* Popups name the flight; the page sets this from /api/map-data's run_titles. */
+window.WF_RUN_TITLES = window.WF_RUN_TITLES || {};
+
 function siteImageLinks(s, label) {
   const byRun = new Map();
   for (const m of s.members || []) {
@@ -361,16 +631,16 @@ function sitePopupHtml(s, i) {
   const members = siteImageLinks(s, `Site ${i + 1}`).map(l => `
     <div style="display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin-top:3px;">
       <span class="mono" style="font-size:10px; color:#6b6b63; overflow:hidden;
-            text-overflow:ellipsis; white-space:nowrap;">${esc(l.runId)}</span>
+            text-overflow:ellipsis; white-space:nowrap;" title="${esc(l.runId)}">${esc(window.WF_RUN_TITLES[l.runId] || l.runId)}</span>
       <a href="${l.url}" style="color:#2D5A2D; font-weight:600; font-size:10px; white-space:nowrap;"
-         >${l.names.length} image${l.names.length === 1 ? "" : "s"} &rarr;</a>
+         >${plural(l.names.length, "image")} &rarr;</a>
     </div>`).join("");
   const thumb = ((s.members || []).find(m => m.thumb) || {}).thumb;
   return `
     <div style="display:flex; gap:10px; max-width:250px;">
       ${thumb ? `<img src="${esc(thumb)}" alt="" style="width:70px; height:70px; object-fit:cover; border-radius:6px; border:1px solid #ddd; flex-shrink:0;">` : ""}
       <div style="min-width:0;">
-        ${kindBadge(s.kind)} <span class="badge ${s.severity}" style="margin-left:2px;">${SEV[s.severity].label.toUpperCase()}</span>
+        ${siteKinds(s).map(k => kindBadge(k)).join(" ")} <span class="badge ${s.severity}" style="margin-left:2px;">${SEV[s.severity].label.toUpperCase()}</span>
         <div style="font-size:12px; font-weight:600; margin-top:5px;">Site ${i + 1} · ${s.count} image${s.count === 1 ? "" : "s"}</div>
         <div class="mono" style="font-size:10px; color:#8a8a82;">${fmtCoord(s.lat, s.lon)}</div>
       </div>

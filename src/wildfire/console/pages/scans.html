@@ -128,7 +128,7 @@
     </div>
 
     <div class="tbl-head">
-      <span>SCAN ID</span><span>DATE</span><span>DETECTIONS</span>
+      <span>FLIGHT</span><span>ANALYSED</span><span>DETECTIONS</span>
       <span style="text-align:right;">IMAGES</span><span>SEVERITY</span><span>STATUS</span>
       <span style="text-align:right;">ACTION</span>
     </div>
@@ -550,15 +550,18 @@ function statusChip(s) {
 function actionCell(s) {
   if (s.status === "processing") {
     const j = s.job || {};
-    const label = j.total ? `${j.done}/${j.total}` : "starting";
+    const label = (j.total ? `${j.done}/${j.total}` : "starting")
+      + (j.eta_s != null ? ` \u00b7 ${fmtDuration(j.eta_s)} left` : "");
     return `<span class="mono" style="font-size:12px; color:var(--amber-text); font-weight:500;">${esc(j.current || "")} ${label}</span>`;
   }
   if (s.status === "failed")
     return `<span class="mono" style="font-size:11px; color:var(--red);" title="${esc((s.job || {}).error || "")}">error</span>`;
+  // Every row has the same two slots, so "Open" lines up down the column; it
+  // used to shift left on rows without a report.
   const report = s.report_url
-    ? `<a style="font-size:12px; color:var(--muted-3);" href="${esc(s.report_url)}" target="_blank" rel="noopener" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration=''">Report</a>`
-    : "";
-  return `<a class="link-green" style="font-size:12px;" href="/scans/${encodeURIComponent(s.id)}">View Details</a>${report}`;
+    ? `<a class="act-pdf" href="${esc(s.report_url)}" target="_blank" rel="noopener">PDF</a>`
+    : `<span class="act-pdf none" title="No report yet - generate one from the scan">PDF</span>`;
+  return `<a class="link-green" style="font-size:12px;" href="/scans/${encodeURIComponent(s.id)}">Open</a>${report}`;
 }
 
 function drawTable() {
@@ -571,10 +574,10 @@ function drawTable() {
     `Showing ${list.length} of ${SCANS.length} scans`;
   document.getElementById("rows").innerHTML = list.map(s => `
     <div class="tbl-row">
-      <span class="scan-id" title="${esc(s.id)}">${esc(s.id)}</span>
+      ${runLabel(s)}
       <div style="line-height:1.3;">
         <div style="font-size:12px; font-weight:500;">${esc(s.date) || "—"}</div>
-        <div class="mono" style="font-size:11px; color:var(--muted-3);">${esc(s.time)}</div>
+        <div class="mono" style="font-size:11px; color:var(--muted-3);">${esc(s.time || "")}</div>
       </div>
       <span style="font-size:13px; color:var(--text-2);">${esc(countsLine(s.detections_by_type))}${s.reviewed ? ' <span class="badge low" style="margin-left:6px;">REVIEWED</span>' : ""}</span>
       <span class="mono" style="font-size:13px; text-align:right; color:var(--text-2);">${s.images || "—"}</span>
@@ -582,6 +585,7 @@ function drawTable() {
            title="${esc(s.flame_images ? `flame in ${s.flame_images} of ${s.images} images` : "worst image in this run")}">
         ${sevBadge(s.severity)}
         ${sevMixBar(s.severity_mix, s.images)}
+        ${staleChip(s)}
       </div>
       <span>${statusChip(s)}</span>
       <div style="display:flex; align-items:center; justify-content:flex-end; gap:10px;">${actionCell(s)}</div>

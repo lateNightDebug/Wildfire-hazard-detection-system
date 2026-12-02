@@ -10,6 +10,7 @@ Run:  python -m src.wildfire.console    (opens http://127.0.0.1:7861)
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,18 +24,61 @@ from typing import Optional
 
 import cv2
 from fastapi import FastAPI, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ..config import PROJECT_ROOT, Settings, load_settings
 from ..imageio_utils import SUPPORTED_EXTS
-from ..types import BatchResult, Detection
+from ..types import BatchResult, Detection, run_absolute
 from . import data, ingest
 from .jobs import JobManager
 
 PKG_DIR = Path(__file__).resolve().parent
 PAGES = PKG_DIR / "pages"
+
+# Every page links the same console.css/console.js, so a browser that kept one
+# and refetched the other runs old HTML against new JS -- which surfaces as an
+# "X is not defined" for a helper that plainly exists, or one just deleted (see
+# gotcha 11 in AGENTS.md: removing kindLegendHtml broke a still-cached /map).
+# Stamping each link with a version that moves when the file does makes the
+# browser fetch the pair that shipped together.
+_STATIC_LINK = re.compile(r'(?P<attr>href|src)="/static/(?P<path>[^"?]+)"')
+
+
+def _asset_version(rel: str) -> str:
+    """Short cache key for one file under static/; empty if it is not there.
+
+    Keyed on mtime and size rather than on the contents: two stats beat hashing
+    150 KB of vendored Leaflet on every page request, and a checkout that
+    rewrites a file always moves its mtime. The trade is that pulling an
+    unchanged file still restamps it, which costs one refetch after a pull -
+    exactly when you want one anyway.
+    """
+    try:
+        st = (PKG_DIR / "static" / rel).stat()
+    except OSError:
+        return ""
+    return hashlib.sha1(f"{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:8]
+
+
+def _page(name: str) -> HTMLResponse:
+    """A console page with its static links version-stamped.
+
+    Served as HTML rather than a FileResponse so the stamps can be injected, and
+    marked no-cache so the page itself is always revalidated: the assets it
+    points at carry versions and may be cached hard, but the document naming
+    them must never be stale.
+    """
+    html = (PAGES / name).read_text(encoding="utf-8")
+
+    def stamp(m: "re.Match[str]") -> str:
+        version = _asset_version(m.group("path"))
+        query = f"?v={version}" if version else ""
+        return f'{m.group("attr")}="/static/{m.group("path")}{query}"'
+
+    return HTMLResponse(_STATIC_LINK.sub(stamp, html),
+                        headers={"Cache-Control": "no-cache"})
 REVIEW_APP_URL = "http://127.0.0.1:7860"  # the Gradio Layer-1.5 annotator
 REVIEW_PORT = 7860
 
@@ -63,6 +107,10 @@ class LabelsBody(BaseModel):
     labels: dict[str, list[dict]]
 
 
+class TitleBody(BaseModel):
+    title: str = ""
+
+
 class ImageReviewBody(BaseModel):
     name: str          # image within the run
     reviewed: bool     # True = operator confirms this image, False = undo
@@ -88,6 +136,13 @@ _EDITABLE_SETTINGS: dict = {
     "perform_standard_pred": bool,
     "severity_deadtrees_high": lambda v: max(0.1, float(v)),
     "severity_deadtrees_medium": lambda v: max(0.1, float(v)),
+    "severity_fallen_high": lambda v: max(0.0, float(v)),
+    "severity_fallen_medium": lambda v: max(0.0, float(v)),
+    "class_conf_thresholds": lambda v: {
+        str(k): max(0.0, min(0.99, float(x)))
+        for k, x in (v or {}).items() if isinstance(x, (int, float, str))
+    } if isinstance(v, dict) else {},
+    "df_target_gsd_cm": lambda v: 0.0 if float(v) <= 0 else max(1.0, min(50.0, float(v))),
     "onnx_input_size": lambda v: max(64, min(4096, int(v))),
     "onnx_normalize": lambda v: v if v in ("0-255", "0-1", "imagenet") else "0-255",
     "onnx_channel_order": lambda v: v if v in ("RGB", "BGR") else "RGB",
@@ -176,8 +231,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.cloud_jobs = {}   # run_id -> cloud upload status
     app.state.scan_progress = {"state": "idle"}  # mission-folder scan, polled by the page
 
+    def _scan_cache_file() -> Path:
+        return app.state.settings.output_path / ".scan_cache.json"
+
     def _scan_cached(folder: str) -> dict:
         """Scan the mission folder, reusing the result while nothing changed.
+
+        Two layers, because they miss for different reasons: this process's
+        memory, then the cache a PREVIOUS run left on disk. Without the second
+        one every launch of the console repeats the whole EXIF pass before the
+        Scans page can paint.
 
         Publishes progress to app.state so the page can poll it: the scan is one
         blocking request that reads EXIF from every image, which on a full SD
@@ -188,6 +251,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cached and cached[0] == sig:
             app.state.scan_progress = {"state": "idle"}
             return cached[1]
+
+        stored = ingest.load_scan_cache(_scan_cache_file(), folder, sig)
+        if stored is not None:
+            app.state.source_cache[folder] = (sig, stored)
+            app.state.scan_progress = {"state": "idle"}
+            return stored
 
         def report(done: int, total: int) -> None:
             app.state.scan_progress = {"state": "scanning", "done": done,
@@ -200,6 +269,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             app.state.scan_progress = {"state": "idle"}
         app.state.source_cache[folder] = (sig, result)
+        ingest.save_scan_cache(_scan_cache_file(), folder, sig, result)
         return result
 
     def _source_payload(folder: str) -> dict:
@@ -243,31 +313,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------- pages
     @app.get("/")
     def page_dashboard():
-        return FileResponse(PAGES / "dashboard.html")
+        return _page("dashboard.html")
 
     @app.get("/scans")
     def page_scans():
-        return FileResponse(PAGES / "scans.html")
+        return _page("scans.html")
 
     @app.get("/scans/{run_id}")
     def page_detail(run_id: str):
-        return FileResponse(PAGES / "detail.html")
+        return _page("detail.html")
 
     @app.get("/review")
     def page_review():
-        return FileResponse(PAGES / "review.html")
+        return _page("review.html")
 
     @app.get("/map")
     def page_map():
-        return FileResponse(PAGES / "map.html")
+        return _page("map.html")
 
     @app.get("/reports")
     def page_reports():
-        return FileResponse(PAGES / "reports.html")
+        return _page("reports.html")
 
     @app.get("/settings")
     def page_settings():
-        return FileResponse(PAGES / "settings.html")
+        return _page("settings.html")
 
     # ------------------------------------------------------------- api
     @app.get("/api/summary")
@@ -306,6 +376,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/models")
     def api_models():
         return {"models": data.model_status(app.state.settings)}
+
+    @app.get("/api/jobs")
+    def api_jobs():
+        """Detection jobs for the progress pill every page shows in its header.
+
+        Finished ones are included so a page can announce a job that ended while
+        the operator was elsewhere; the browser decides which it has announced.
+        """
+        jobs = app.state.jobs.all()
+        titles = {}
+        for j in jobs:
+            if j.state == "done":
+                s = data.scan_summary(app.state.settings.output_path / j.id, app.state.settings)
+                titles[j.id] = (s or {}).get("title")
+        return {"jobs": [{**j.to_dict(), "title": titles.get(j.id)} for j in jobs]}
 
     @app.get("/api/jobs/{job_id}")
     def api_job(job_id: str):
@@ -413,6 +498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "url": data._rel_url(str(pdf), settings.output_path),
                     "size_kb": st.st_size // 1024,
                     "created": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                    "title": s["title"], "flown_date": s["flown_date"],
                     "severity": s["severity"], "reviewed": s["reviewed"],
                     "detections_by_type": s["detections_by_type"], "images": s["images"],
                 })
@@ -531,7 +617,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         im = next((i for i in (batch or {}).get("images", []) if i.get("name") == name), None)
         if im is None:
             raise HTTPException(404, "unknown image")
-        src = im.get("annotated_path") or im.get("orig_display_path")
+        src = run_absolute(im.get("annotated_path") or im.get("orig_display_path"),
+                           run_dir)
         thumb = ingest.make_thumb(src, app.state.settings.output_path / "_thumbs",
                                   max_px=220) if src else None
         if thumb is None:
@@ -612,25 +699,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         batch_file = run_dir / "batch.json"
         if not batch_file.exists():
             raise HTTPException(404, f"run '{run_id}' has no batch.json")
-        batch = BatchResult.from_dict(json.loads(batch_file.read_text(encoding="utf-8")))
+        batch = BatchResult.from_dict(
+            json.loads(batch_file.read_text(encoding="utf-8")), run_dir)
         path_by_name = {im.name: im.path for im in batch.images}
 
         records = []
+        covered = []
         for name, boxes in body.labels.items():
             image_path = path_by_name.get(name)
             if image_path is None:
                 raise HTTPException(400, f"unknown image '{name}' in this run")
+            covered.append(image_path)
             for b in boxes:
                 xyxy = [round(float(v), 1) for v in b.get("xyxy", [])]
                 if len(xyxy) != 4 or xyxy[2] <= xyxy[0] or xyxy[3] <= xyxy[1]:
                     continue
                 records.append({"image": image_path, "xyxy": xyxy,
                                 "class": str(b.get("class") or "Dead Tree")})
-        labels = {"labels": records}
+        # Every image this review covered, INCLUDING the ones the reviewer left
+        # with no boxes. `labels` holds positives only, so without this an image
+        # someone emptied looks exactly like one they never opened - and the
+        # detection they deleted comes back on the next load, on the detail page
+        # and as a pin on the map. The reviewer saw a false flame, deleted it,
+        # saved, and it was still there.
+        labels = {"labels": records, "reviewed_images": sorted(set(covered))}
         (run_dir / "labels.json").write_text(json.dumps(labels, indent=2), encoding="utf-8")
         _confirmed_batch(batch, labels, run_dir)  # refresh confirmed imagery
         detail = data.scan_detail(Path(run_id).name, settings)
         return {"saved": len(records), "detail": detail}
+
+    @app.post("/api/scans/{run_id}/redetect")
+    def api_redetect(run_id: str):
+        """Run the current detector over a scan's original photos, as a NEW scan.
+
+        The old one is kept untouched - it may hold a review - and the new one is
+        comparable with everything else made by this version.
+        """
+        run_dir = app.state.settings.output_path / Path(run_id).name
+        batch_file = run_dir / "batch.json"
+        if not batch_file.exists():
+            raise HTTPException(404, f"run '{run_id}' not found")
+        images = json.loads(batch_file.read_text(encoding="utf-8")).get("images", [])
+        paths = [Path(im["path"]) for im in images if im.get("path") and Path(im["path"]).is_file()]
+        if not paths:
+            raise HTTPException(400, "the original photos are no longer where they were "
+                                     "when this scan was made, so it cannot be re-detected")
+        job = app.state.jobs.start_detection(paths, app.state.settings)
+        return JSONResponse({"job": job.to_dict(), "images": len(paths),
+                             "missing": len(images) - len(paths)}, status_code=202)
+
+    @app.post("/api/scans/{run_id}/title")
+    def api_set_title(run_id: str, body: TitleBody):
+        """Name a run. An empty title goes back to the one built from capture time."""
+        run_dir = app.state.settings.output_path / Path(run_id).name
+        if not (run_dir / "batch.json").exists() and not (run_dir / "labels.json").exists():
+            raise HTTPException(404, f"run '{run_id}' not found")
+        title = data.write_run_title(run_dir, body.title)
+        summary = data.scan_summary(run_dir, app.state.settings) or {}
+        return {"title": summary.get("title", title), "title_custom": bool(title)}
 
     @app.post("/api/scans/{run_id}/image-reviewed")
     def api_mark_image_reviewed(run_id: str, body: ImageReviewBody):
@@ -677,7 +803,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 from ..llm import generate_analysis, resolve_model_id
                 from ..report import build_report, build_summary_text, timestamped_report_path
 
-                batch = BatchResult.from_dict(json.loads(batch_file.read_text(encoding="utf-8")))
+                batch = BatchResult.from_dict(
+                    json.loads(batch_file.read_text(encoding="utf-8")), run_dir)
                 labels_file = run_dir / "labels.json"
                 reviewed = labels_file.exists()
                 if reviewed:

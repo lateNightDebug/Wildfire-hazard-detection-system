@@ -259,3 +259,130 @@ def test_pin_filter_is_wired_up():
             f"{page} touches localStorage directly; go through "
             f"loadKindFilter/saveKindFilter so the two maps cannot drift apart"
         )
+
+
+# --------------------------------------------------------- cache busting
+# Gotcha 11: a browser that kept the old HTML and refetched console.js (or the
+# reverse) runs a mismatched pair, and the symptom is an "X is not defined" for
+# a helper that plainly exists. The server stamps every /static/ link with a
+# version that moves when the file does, so the browser cannot mix generations.
+
+
+def _client():
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    import tempfile
+
+    from fastapi.testclient import TestClient
+
+    from src.wildfire.config import Settings
+    from src.wildfire.console.server import create_app
+
+    tmp = tempfile.mkdtemp()
+    return TestClient(create_app(Settings(output_dir=tmp, models_dir=tmp,
+                                          model_sources=[])))
+
+
+ROUTES = ["/", "/scans", "/review", "/map", "/reports", "/settings",
+          "/scans/console_20260101_000000"]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_served_pages_stamp_every_static_link(route: str):
+    body = _client().get(route).text
+    bare = re.findall(r'(?:href|src)="(/static/[^"]*)"', body)
+    assert bare, f"{route} links no /static asset at all"
+    unstamped = [u for u in bare if "?v=" not in u]
+    assert not unstamped, f"{route} serves unstamped assets: {unstamped}"
+
+
+def test_pages_are_served_no_cache():
+    """The document naming the versions must never itself be stale."""
+    r = _client().get("/")
+    assert r.headers.get("cache-control") == "no-cache"
+    assert r.headers["content-type"].startswith("text/html")
+
+
+def test_a_stamped_asset_still_resolves():
+    client = _client()
+    url = re.search(r'(/static/console\.js\?v=[a-f0-9]+)', client.get("/").text)
+    assert url, "console.js is not stamped"
+    assert client.get(url.group(1)).status_code == 200
+
+
+def test_the_stamp_moves_when_the_asset_changes(tmp_path, monkeypatch):
+    from src.wildfire.console import server
+
+    def stamp() -> str:
+        return re.search(r'console\.js\?v=([a-f0-9]+)', _client().get("/").text).group(1)
+
+    before = stamp()
+    original = SHARED_JS.read_bytes()
+    try:
+        SHARED_JS.write_bytes(original + b"\n// touched by the test\n")
+        assert stamp() != before, "editing console.js left the stamp unchanged"
+    finally:
+        SHARED_JS.write_bytes(original)
+
+
+# ------------------------------------------------------- unsaved review work
+# Review is the longest task in the app, and it used to be one keystroke from
+# loss: the d/s/r/m/p/e page shortcuts called location.href directly, and no
+# page asked before leaving. These are textual, like the rest of this file.
+
+DETAIL_HTML = PAGES / "detail.html"
+
+
+def test_page_shortcuts_go_through_the_leave_guard():
+    js = SHARED_JS.read_text(encoding="utf-8")
+    nav = js[js.index("const NAV_KEYS"):]
+    nav = nav[:nav.index("});") + 3]
+    assert "wfNavigate(href)" in nav and "location.href" not in nav, \
+        "a page shortcut must not leave without asking"
+    assert "WF_SUPPRESS_NAV_KEYS" in nav, "review must be able to switch the letters off"
+    assert "function wfNavigate" in js and "beforeunload" in js and "function wfConfirm" in js
+
+
+def test_the_review_page_guards_its_work():
+    html = DETAIL_HTML.read_text(encoding="utf-8")
+    assert "window.WF_LEAVE_GUARD" in html, "leaving with unsaved boxes must ask"
+    assert "window.WF_SUPPRESS_NAV_KEYS = on" in html, "letters are off while reviewing"
+    assert "localStorage.setItem(DRAFT_KEY" in html, "work survives a closed window"
+    for fn in ("remember()", "changed()"):
+        assert html.count(fn) >= 3, f"every box edit should go through {fn}"
+
+
+def test_number_keys_match_the_label_dropdown_order():
+    """Pressing 2 must give the label second in the list, or a reviewer working
+    from the dropdown learns the wrong key."""
+    html = DETAIL_HTML.read_text(encoding="utf-8")
+    keys = re.search(r"const LABEL_KEYS = \[([^\]]+)\]", html).group(1)
+    keys = [k.strip().strip('"') for k in keys.split(",")]
+    select = re.search(r'<select id="label-pick"[^>]*>(.*?)</select>', html, re.S).group(1)
+    options = re.findall(r"<option>([^<]+)</option>", select)
+    assert keys == options
+
+
+def test_wheel_zoom_measures_where_the_frame_landed():
+    """#stage is centred in a flex box, so widening it also moves its own edge.
+    Predicting the pan from the old edge drifted every wheel step (about 530 px
+    of a 5280 px frame per step); the handler must measure after resizing."""
+    html = DETAIL_HTML.read_text(encoding="utf-8")
+    wheel = html[html.index('previewEl.addEventListener("wheel"'):]
+    wheel = wheel[:wheel.index("{ passive: false }")]
+    after = wheel[wheel.index("zoom = nz"):]
+    assert after.index("applyZoom()") < after.index("getBoundingClientRect()"), \
+        "the wheel handler must measure the stage after applying the new zoom"
+
+
+def test_the_minimap_follows_the_view_and_keeps_its_clicks():
+    """The minimap frame is redrawn wherever the view changes, and a click on it
+    must not reach the viewer underneath - in review that would draw a box."""
+    html = DETAIL_HTML.read_text(encoding="utf-8")
+    apply = html[html.index("function applyZoom"):]
+    apply = apply[:apply.index("\n}\n")]
+    assert "updateMinimap()" in apply
+    wire = html[html.index("function wireMinimap"):]
+    wire = wire[:wire.index("\n}\n")]
+    assert wire.count("stopPropagation") >= 4
+    assert 'id="minimap"' in html and "wireMinimap();" in html

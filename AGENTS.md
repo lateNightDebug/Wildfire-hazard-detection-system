@@ -136,6 +136,10 @@ src/wildfire/console/          <- the actual product UI
   static/console.css   design tokens in :root + components
   static/console.js    shared JS: nav, branding, map helpers
 
+mobile/           Expo field viewer (JS, separate stack). Reads the
+                  results.json.gz cloud_sync.py uploads; runs no detection.
+                  Read mobile/README.md before touching it - and its own
+                  AGENTS.md, which pins the Expo docs version
 scripts/          run_detection, generate_report, export_labels,
                   upload_to_custom_vision, fetch_map_tiles,
                   fetch_map_overlays, install_desktop_app
@@ -194,8 +198,13 @@ outputs/<run>_<timestamp>/
   belong in a document handed to a client. Runs predating `machine` show the
   device under the honest label "Compute device" rather than faking a host name.
 - **Map/box colors encode hazard TYPE**: flame red `#E05555`, smoke slate
-  `#546E7A`, dead tree bone `#D9CDB0`, and each type also carries an icon
-  (flame / puff / bare trunk) so color is never the only channel. Severity
+  `#546E7A`, dead tree bone `#D9CDB0`, fallen tree sky blue `#29B6F6`, and each
+  type also carries an icon (flame / puff / bare trunk / diagonal log) so color
+  is never the only channel. No fifth colour can reach 3:1 luminance contrast
+  against all of the first three - slate is dark and bone is light - so sky blue
+  is separated by hue: its nearest neighbour under simulated deuteranopia and
+  protanopia is dE 40+, wider than the existing flame/bone pair (30.1).
+  `tests/test_fallen_trees.py` checks the fallen colour in all four places. Severity
   badges are a separate axis; do not merge the two color systems. Smoke and
   dead tree were orange and yellow until a client review: only 1.48:1 apart,
   below WCAG's 3:1 for graphics and identical under red-green colorblindness.
@@ -292,16 +301,117 @@ outputs/<run>_<timestamp>/
     O(n * sites) and took 7.5 s at that size -- inside a web request, so the
     window froze. It is grid-indexed now; keep any new geo work off nested
     scans, and size test data by the MONTH, not by one 60-photo run.
-11. **Browsers cache pages and `static/` across code updates.** The symptom is
-    an `Uncaught ReferenceError` for a shared helper that plainly exists — or
-    one that was just deleted: removing `kindLegendHtml` broke a still-cached
-    `/map` that called it, while the fresh `console.js` loaded fine beside it.
-    Old HTML + new JS (or the reverse) is a stale-cache mix, not a code bug:
-    hard-refresh (Ctrl+Shift+R / Cmd+Shift+R) before debugging any
-    "helper is not defined" error, and hard-refresh once after pulling
-    someone's console changes. The lasting fix, if this keeps biting, is a
-    version query on the shared `<script>`/`<link>` tags — a cross-page
-    change to decide as a team.
+11. **Browsers used to mix generations of the console. Fixed 2026-08-19.** The
+    symptom was an `Uncaught ReferenceError` for a shared helper that plainly
+    exists — or one that was just deleted: removing `kindLegendHtml` broke a
+    still-cached `/map` that called it, while the fresh `console.js` loaded fine
+    beside it. Old HTML + new JS is a stale-cache mix, not a code bug.
+    `server._page()` now stamps every `/static/` link with a version taken from
+    that file's mtime and size, and serves the page itself `no-cache`, so the
+    browser cannot keep one half of a pair. **What this means for you:** you no
+    longer need to hard-refresh after pulling someone's console changes, and if
+    you ever see a "helper is not defined" again it IS a code bug — go and read
+    it. Do not hand-edit the `<script>`/`<link>` tags to add your own query;
+    `tests/test_frontend_contract.py` fails if a page serves an unstamped asset.
+
+12. **Never store an absolute path in a file that outlives the session.** The
+    desktop launcher baked one in and moving the project made the app do
+    nothing at all; `batch.json` baked in three per image and moving the project
+    made every past run show no imagery, in the console AND the PDF, while the
+    files sat untouched on disk. Both were silent. Derived artifacts are stored
+    relative to their run folder now (`types.run_relative` / `run_absolute`) -
+    pass the run dir to `BatchResult.to_dict()` and `from_dict()` whenever you
+    touch batch.json. `path` is the exception: it points at the operator's
+    source photo outside the run folder and identifies the image across re-runs.
+
+13. **A detector is only valid at the scale it was trained on.** DeepForest
+    learned crowns on NEON imagery near 10 cm/px. A DJI L2 at 53 m records
+    1.4 cm/px - seven times finer - and at that magnification the shapes that
+    match "a crown" are branches, shrubs and dead grass: 70 detections on one
+    frame whose MEDIAN width was 0.9 m of ground, boxes on shadow and bare
+    earth. `deepforest_detector._at_training_scale` now resamples each frame
+    toward `df_target_gsd_cm` (default 4) using the GSD computed from EXIF, and
+    scales the boxes back. Before blaming a model for poor accuracy, compute
+    what one pixel is worth on the ground and compare it with the model's
+    training data. Do not remove this because "it throws away resolution" -
+    the resolution was making it worse, and measurably so.
+
+14. **A file that records only positives cannot say "I checked and found
+    nothing".** `labels.json` held confirmed boxes, so an image the reviewer
+    emptied looked exactly like one they never opened, and both fell back to the
+    model's proposals: a false flame that someone deleted and saved came back on
+    the detail page, on its thumbnail, and as a pin on the map - where it also
+    drove the hazard-type filter. `reviewed_images` records the coverage of a
+    save. Read a verdict through `data.review_verdict()` / `data.boxes_for()`
+    rather than reaching into labels.json, and remember the two box shapes: a
+    proposal carries `display`, a confirmed box carries `class`.
+15. **`transform: scale()` magnifies a bitmap; it does not redraw one.** The
+    viewer zoomed with a transform, so a 5280 px frame rasterised at its fitted
+    596 px and 12x showed that 596 px blown up - the operator was told to look
+    closely at detail the browser had already thrown away. Zoom is an explicit
+    width on `#stage` now. Two traps if you touch it: `#stage` is a flex item,
+    so it needs `flex: none` or flex-shrink silently squashes the width back
+    down; and the fit-to-box `max-height` has to be lifted while zoomed. A
+    third: `#stage` is centred, so a wider stage moves its own left/top edge
+    too, and wheel zoom drifted off the cursor (~530 px of the frame per step)
+    until the handler measured where the stage landed instead of predicting it.
+
+16. **Absoluteness is not portable, and this project ships on two platforms.**
+    `Path("/Users/h/x.jpg").is_absolute()` is False on Windows - no drive - and
+    `Path(r"D:\out\x.jpg").is_absolute()` is False on POSIX. Judging a stored
+    path with only the running platform's rules sent a foreign absolute path
+    down the relative branch and glued it onto the run directory. Test both
+    flavours with `PurePosixPath` / `PureWindowsPath` (`PureWindowsPath` splits
+    either separator, so it is the one to use for parts). Write POSIX, read
+    both. `tests/test_run_paths.py` runs the same cases on either OS.
+    Related: `tempfile.TemporaryDirectory` needs `ignore_cleanup_errors=True`
+    anywhere GDAL/rasterio touched the files - Windows will not delete a file
+    something still holds open, and an undeletable temp dir must not fail a job.
+
+17. **Measure a change through the path the operator uses, not a shortcut.**
+    GSD-aware detection (gotcha 13) was built, measured and documented on the
+    ORIGINAL photo path - and never fired in a real job. Every DJI frame is over
+    the 2 MB pre-compression limit, so the pipeline hands detectors a re-encoded
+    copy, and cv2 writes pixels only: no EXIF, no XMP, no ground resolution, so
+    the crown model silently stayed at native scale on every real flight. The
+    copy now carries the original's APP1 segments verbatim
+    (`pipeline._app1_segments`). The lesson is general: a number measured by
+    calling a function directly says nothing about the product until it has
+    been reproduced through `run_batch` or the console's detect job.
+18. **A settings file that lists something must not freeze the list.**
+    `settings.json` holding `model_sources` used to REPLACE the defaults, so a
+    model added in a release could never reach an existing install - and the
+    Settings toggle for a model did nothing once its `.pt` was in `models/`,
+    because every `.pt` there is swept up. New defaults are appended by key; a
+    switched-off source is skipped even if its file is present.
+
+19. **Long work must survive every way of leaving the page.** Box review was
+    one keystroke from loss: the single-letter page shortcuts (d/s/r/m/p/e)
+    called `location.href` directly, nothing asked before a nav link, and a
+    closed window took everything. Leaving now goes through `wfNavigate` and
+    `WF_LEAVE_GUARD` (console.js) - a page with unsaved work sets the guard; a
+    page doing keyboard-heavy work sets `WF_SUPPRESS_NAV_KEYS`; and the review
+    page keeps a localStorage draft it offers back on reopen. Do not rely on
+    the browser's `beforeunload` alone: WebView2 and WKWebView do not reliably
+    show it, and the desktop app is where operators work. Use `wfConfirm`, not
+    `window.confirm`, for the same reason. `tests/test_frontend_contract.py`
+    fails if a page shortcut goes back to `location.href`.
+20. **Name things for the person using them.** A run was its folder,
+    `console_20261105_191505`, dated by when the analysis ran - a year after
+    the flight in the real data. It now has a title (`run.json`, or built from
+    capture time by `gps.capture_window` / `flown_labels`) and the flight's
+    date, with the folder id kept small for whoever needs it. Show a run
+    through `runLabel()` in console.js so every page names it the same way.
+21. **A count is only comparable with counts from the same detector.** The
+    scale fix took the crown model from ~70 "dead trees" per frame to ~20, and
+    the severity thresholds were recalibrated for the new numbers - which left
+    every older run graded High on rules made for a different detector, with
+    nothing on screen to say so. `config.DETECTOR_GENERATION` is recorded in
+    `batch_info`; **bump it whenever a detection change makes old counts
+    incomparable**, and note what changed beside the constant. Runs predating
+    the field are dated by `data.detector_generation()`. Stale runs are tagged,
+    never silently re-graded, and *Re-detect* makes a NEW run from the source
+    photos - the old one may hold a review.
 
 ---
 
@@ -321,18 +431,22 @@ outputs/<run>_<timestamp>/
 
 ## 9. Current state and open items
 
-- **Tests**: 121 passing, 4 skipped (fire/smoke weights absent; icon sizes too
+- **Tests**: 248 passing, 4 skipped (fire/smoke weights absent; icon sizes too
   small to measure). Green on Windows and on macOS 26 / Apple Silicon /
-  Python 3.13. Modules without coverage: `llm.py`, `jobs.py`, `worker.py`,
-  `desktop.py`.
+  Python 3.13. Modules without coverage: `llm.py`; `jobs.py` and `desktop.py` are covered
+  for their logic (time left, finish hooks, notifications, window placement)
+  but not for the subprocess or the live window.
+  `worker.py` covers its protocol only (progress file, error reporting, the
+  settings snapshot) with `detectors`/`pipeline` stubbed - detection itself is
+  exercised by `test_detect_smoke.py`.
 - **macOS**: supported as of 2026-07-27 and exercised end to end on an M-series
   MacBook Air - `install-macos.command`, the `~/Applications` bundle, a detection job
   through the real worker subprocess on MPS, and a generated PDF. Untested
   there: Intel Macs, and cloud sync (no container was configured).
 - **Known weak spots**: ~14 silent `except Exception: pass` handlers and no
   unified logging (only `print` + `outputs/<run>/_worker.log`); training-set
-  export supports Azure Custom Vision only (no YOLO/COCO); no CI; review UI has
-  almost no keyboard shortcuts; `outputs/` grows without an archive feature.
+  export supports Azure Custom Vision only (no YOLO/COCO); no CI; `outputs/`
+  grows without an archive feature.
 - **Waiting on external conditions**: the trained `dead_tree.onnx` from Azure
   (drop into `models/` with its labels file), and a full 100-200 image flight
   shakedown.

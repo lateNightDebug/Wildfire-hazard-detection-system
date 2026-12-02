@@ -10,10 +10,15 @@ so every entry point returns ``None`` rather than raising.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from PIL import ExifTags, Image
+
+# DJI writes its XMP block near the head of the file; reading a bounded
+# prefix avoids pulling a 9 MB frame into memory for one attribute.
+_XMP_SCAN_BYTES = 128 * 1024
 
 
 def _ratio_to_float(x) -> float:
@@ -112,6 +117,120 @@ def extract_altitude(path: str | Path) -> Optional[float]:
     if gps.get(5) == 1:  # GPSAltitudeRef: 1 => below sea level
         alt = -alt
     return alt
+
+
+def relative_altitude(path: str | Path) -> Optional[float]:
+    """Height above the TAKEOFF POINT in meters, from the DJI XMP block.
+
+    Not the same thing as `extract_altitude`, which reports GPS altitude above
+    sea level - 1354 m over Canmore, where the drone was flying 53 m over the
+    trees. Scale depends on height above the canopy, so only this one is usable
+    for it. Non-DJI images have no such tag and return None.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_XMP_SCAN_BYTES)
+    except OSError:
+        return None
+    m = re.search(rb'RelativeAltitude="([+-]?[0-9.]+)"', head)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def ground_sample_distance_cm(path: str | Path) -> Optional[float]:
+    """Centimeters of ground per pixel, or None when the EXIF cannot say.
+
+    Detectors are trained at a scale, and a model shown imagery 7x finer than it
+    was trained on finds the wrong things: DeepForest at NEON's ~10 cm/px looks
+    for whole crowns, and on 1.4 cm/px drone frames the same shapes are single
+    branches. Knowing the real GSD is what lets a detector correct for that.
+
+        GSD = sensor_width * height / (focal_length * image_width)
+
+    and since 35mm-equivalent focal length is DEFINED by sensor_width/focal =
+    36mm/f35, this needs no per-camera sensor table:
+
+        GSD = (36 / f35) * height / image_width
+
+    Deliberately approximate. f35 is rounded in EXIF (24 here, giving 1.51 cm/px
+    against 1.42 from the L2's true 17.3 mm sensor), and it assumes level
+    ground. Both are far inside the tolerance for picking a scale factor.
+    """
+    height = relative_altitude(path)
+    if not height or height <= 0:
+        return None
+    try:
+        with Image.open(path) as img:
+            width = img.size[0]
+            f35 = img.getexif().get_ifd(ExifTags.IFD.Exif).get(41989)  # FocalLengthIn35mmFilm
+    except Exception:
+        return None
+    if not f35 or not width:
+        return None
+    f35 = _ratio_to_float(f35)
+    if f35 <= 0:
+        return None
+    return (36.0 / f35) * height / width * 100.0
+
+
+# Below this there is nothing worth resampling for, and resampling UP is never
+# right: it invents detail the sensor did not record.
+MIN_DOWNSCALE = 1.2
+
+
+def downscale_factor(path: str | Path, target_cm: float) -> float:
+    """How much to shrink a frame so it lands near `target_cm` ground resolution.
+
+    1.0 means "leave it alone": no target, a GSD the EXIF cannot give (guessing
+    a scale is worse than the one actually flown), or a frame already within
+    MIN_DOWNSCALE of the target or coarser than it.
+    """
+    if not target_cm or target_cm <= 0:
+        return 1.0
+    gsd = ground_sample_distance_cm(path)
+    if not gsd or gsd <= 0:
+        return 1.0
+    factor = target_cm / gsd
+    return factor if factor >= MIN_DOWNSCALE else 1.0
+
+
+# ---------------------------------------------------------------- flight time
+# When a flight happened, from its photos - the run list, its title and the PDF
+# cover all date a run by this rather than by when it was analysed.
+
+def day_label(dt: datetime) -> str:
+    return f"{dt.strftime('%b')} {dt.day}, {dt.year}"   # "May 2, 2025" on every OS
+
+
+def capture_window(timestamps) -> Optional[tuple[datetime, datetime]]:
+    """Earliest and latest of some EXIF capture times ("YYYY:MM:DD HH:MM:SS")."""
+    times = []
+    for raw in timestamps:
+        ts = str(raw or "").strip()[:19]
+        for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                times.append(datetime.strptime(ts, fmt))
+                break
+            except ValueError:
+                continue
+    return (min(times), max(times)) if times else None
+
+
+def flown_labels(window: Optional[tuple[datetime, datetime]]) -> tuple[Optional[str], Optional[str]]:
+    """("May 2, 2025", "14:52-14:55"), or a day range and no times across days."""
+    if not window:
+        return None, None
+    start, end = window
+    if start.date() != end.date():
+        same_year = start.year == end.year
+        first = f"{start.strftime('%b')} {start.day}" + ("" if same_year else f", {start.year}")
+        return f"{first} \u2013 {day_label(end)}", None
+    t0, t1 = start.strftime("%H:%M"), end.strftime("%H:%M")
+    return day_label(start), (t0 if t0 == t1 else f"{t0}\u2013{t1}")
 
 
 def extract_timestamp(path: str | Path) -> Optional[str]:

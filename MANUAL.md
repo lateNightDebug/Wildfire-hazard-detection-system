@@ -100,14 +100,61 @@ Review boxes (confirm/draw/delete)  →  Generate Report (PDF)  →  Map / Repor
    Already-analyzed flights collapse into the **✓ ANALYZED** section.
 2. **Detect** — *Detect all* on a flight card, or *Select images* to pick a
    subset in the full-screen chooser. Detection runs in a background
-   low-priority process — keep using the app while it works; progress shows in
-   the Recent Scans table.
+   low-priority process — keep using the app while it works. Progress and the
+   time left show in the header of **every** page (click it for the Scans
+   page), and when the job ends the page says so with a link to the new scan.
+   In the desktop app the progress also shows on the Dock icon (macOS) or in
+   the window title on the taskbar (Windows), and a system notification says
+   the flight is done — so you can walk away from a 20-minute job.
 3. **Review** (the human is the final classifier — detections are proposals):
    open the run → *✎ Review boxes* → wheel-zoom in, delete false boxes, draw
    missed hazards, set labels → *Save review*. Confirmed boxes become the
    training set (`labels.json`) and all counts/maps update.
+   It is built to be done from the keyboard — press **?** for the full list:
+
+   | Key | Does |
+   |---|---|
+   | ← → | Previous / next photo |
+   | Enter | Mark this photo reviewed and go to the next |
+   | 1 2 3 4 | Label: Dead Tree, Fallen Tree, Flame, Smoke |
+   | Tab / Shift+Tab | Select the next / previous box and zoom to it |
+   | Delete | Delete the selected box |
+   | Ctrl+Z / Ctrl+Shift+Z | Undo / redo (Cmd on a Mac) |
+   | Ctrl+S | Save the review |
+
+   Press **?** on any page (or the **?** button in the header) for the
+   shortcuts of that page plus the page letters — D S R M P E for Dashboard,
+   Scans, Review, Map, Reports, Settings.
+
+   **Your review cannot be lost by accident.** Leaving the page with unsaved
+   changes asks first, the page-letter shortcuts are switched off while you
+   review, and every change is also kept in a draft on this computer — if the
+   window closes or the computer restarts, opening the run again offers
+   *Restore and continue*.
+   **Reading a scan.** Boxes are drawn over the photo, not into it: the *Show*
+   bar above the viewer hides or shows each hazard type and turns the labels
+   on or off (remembered on that computer), and *Original* shows the bare
+   photo. Each row of the detection list gives the box's size **on the
+   ground**, in metres, from the photo's altitude and camera, and a
+   confidence band — *high* (85%+), *medium* (60%+) or *low* — instead of a
+   percentage that read "100%" on half the boxes.
+   Zoomed in, a **minimap** in the corner shows the whole photo, its boxes,
+   and a frame around the part on screen; click or drag in it to move there.
+
+   **"Older detector".** Detection improved on 2026-11-05 (dead trees at the
+   scale the model was trained on, fallen trees, stricter flame/smoke). Scans
+   made before that carry an *OLDER DETECTOR* tag: their counts are not
+   comparable with new scans, and their severity is graded on thresholds made
+   for the new detector, so it is usually overstated. *↻ Re-detect* on the
+   scan runs the current detector over the same photos as a **new** scan —
+   the old one, and any review on it, is kept. It needs the original photos
+   to still be where they were.
 4. **Report** — *Generate Report* on the detail page. Each PDF is timestamped,
    never overwritten; all PDFs are listed on the Reports page.
+   Runs are named after their flight — "May 2, 2025 · 14:52–14:55", from the
+   photos' capture time — and dated by when they were **flown**, with the
+   analysis time shown beside it. *✎ Rename* on a run gives it your own name;
+   clearing the name goes back to the capture time.
 5. **Overview** — Dashboard (stats, map, review backlog, training-set size),
    Review page (day-by-day backlog), Map page (site markers: flame red, smoke
    slate grey, dead tree bone white, each with its own icon; nearby images
@@ -116,6 +163,10 @@ Review boxes (confirm/draw/delete)  →  Generate Report (PDF)  →  Map / Repor
    On both maps the legend doubles as a filter: click a hazard type to hide or
    show its pins and its site-list rows (one shared choice, remembered on that
    computer).
+
+The desktop window reopens at the size and place you left it. If that place
+is no longer on any screen (a laptop undocked from its monitor), it opens
+centred instead; delete `config/window_state.json` to reset it.
 
 ## 5. Where your data lives
 
@@ -158,7 +209,7 @@ Everything is local; nothing is uploaded anywhere.
 | Report has no AI analysis section | LM Studio isn’t running — optional; start it and regenerate |
 | GPS missing on the map | Photos lack EXIF GPS and no `.MRK` file sits beside them |
 | App feels slow during detection | Expected on CPU-only machines; the UI stays usable — check progress in Scans |
-| Page shows errors or looks half-updated right after a software update | The browser kept old files cached — hard-refresh (Ctrl+Shift+R; ⌘⇧R on macOS); if the desktop window persists, close and reopen it |
+| Page shows errors or looks half-updated right after a software update | Should no longer happen — the console versions its own files since 2026-08-19. If it does, close and reopen the app; if that fails, hard-refresh (Ctrl+Shift+R; ⌘⇧R on macOS) and report it, because it now means a real bug |
 
 ## 8. Known limits (by design)
 
@@ -171,3 +222,24 @@ Everything is local; nothing is uploaded anywhere.
 - Overlapping flight photos re-shoot the same trees; the map merges images
   within 40 m into one *site*, but raw detection counts still contain overlap.
   Full de-duplication (orthomosaic pipeline) is on the roadmap.
+- **Fallen trees are found by a second model, and one log may appear as several
+  pieces.** Standing dead trees come from a crown model, which cannot see a tree
+  lying on the ground; fallen trees (sky-blue boxes and pins) come from a deadwood
+  model trained in Finnish boreal forest. A long log is often reported as two to
+  four short boxes, so treat the fallen count as "how much downed wood", not a
+  count of trees.
+- **A standing dead tree that has lost its crown is often missed.** The crown
+  model needs a crown to find.
+- **The box covers the crown, not the tree.** Photos are taken straight down, so
+  the trunk sits underneath its own crown and is not in the picture. A whole-tree
+  outline needs oblique photos or the LiDAR payload, not a better model.
+- **Flame and smoke are weak from the air, and deliberately made quiet.** The
+  fire model was trained on fire photographed from the ground; from 50 m looking
+  straight down, sunlit dead grass reads as flame. Over 36 fire-free frames from
+  real flights it reported 19 flames and 11 smokes. Flame and smoke therefore
+  need 0.60 confidence where dead trees need 0.30 (`class_conf_thresholds`),
+  which cut that to two flames and no smoke. **What has never been measured is
+  what that costs when there IS a fire** - we hold no imagery of one. Treat a
+  flame marker as "look at this photo", never as a fire alarm, and treat its
+  absence as no information at all: this survey is a fuel-mapping tool, not a
+  fire-detection sensor.

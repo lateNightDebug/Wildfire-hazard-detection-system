@@ -8,6 +8,18 @@
 <style>
   .preview-box { overflow:hidden; }
   #stage { transform-origin: 0 0; }
+  /* Minimap: the whole frame, with a frame around the part on screen. Shown
+     only while some of the image is off screen (see updateMinimap). */
+  .minimap { position: absolute; right: 12px; bottom: 12px; z-index: 3; width: 184px;
+             line-height: 0; border-radius: 6px; overflow: hidden; cursor: crosshair;
+             border: 1px solid rgba(255,255,255,.55); box-shadow: 0 4px 16px rgba(0,0,0,.45);
+             background: #0d1011; touch-action: none; }
+  .minimap[hidden] { display: none; }
+  .minimap img { width: 100%; display: block; opacity: .85; }
+  .minimap svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .minimap svg rect { stroke: rgba(0,0,0,.6); stroke-width: .5px; vector-effect: non-scaling-stroke; }
+  .mm-view { position: absolute; border: 2px solid #fff; border-radius: 2px; pointer-events: none;
+             box-shadow: 0 0 0 1px rgba(0,0,0,.6), 0 0 0 999px rgba(0,0,0,.35); }
   /* Locate-a-detection ring. Uses the severity token rather than a hex copy so
      it tracks the palette; colour-mix supplies the fading halo. */
   @keyframes focusPulse {
@@ -19,9 +31,22 @@
   #det-table [data-di] { cursor: pointer; }
   #det-table [data-di]:hover { background: #faf9f4; }
   #overlay { position:absolute; inset:0; width:100%; height:100%; touch-action:none; }
-  #overlay rect.box { fill:transparent; stroke-width:2.5; cursor:pointer; }
-  #overlay rect.box.sel { stroke-dasharray:6 4; stroke-width:3.5; }
-  #overlay text { font:600 15px 'IBM Plex Mono',monospace; paint-order:stroke; stroke:#000a; stroke-width:3; fill:#fff; pointer-events:none; }
+  /* Boxes are drawn live over the original photo in both view and review mode.
+     non-scaling-stroke keeps a line 2 px on screen at any zoom, and --fs (set
+     from the zoom in applyZoom) keeps labels ~12 px on screen - they used to be
+     burned into the JPEG in image pixels, unreadable at fit and huge zoomed in. */
+  #overlay rect.box { fill:transparent; stroke-width:2px; vector-effect:non-scaling-stroke; cursor:pointer; }
+  #overlay rect.box.sel { stroke-dasharray:6 4; stroke-width:3px; }
+  #overlay.view { pointer-events:none; }
+  #overlay text { font:600 var(--fs, 15px) 'IBM Plex Mono',monospace; paint-order:stroke; stroke:#000c;
+                  stroke-width:.24em; fill:#fff; pointer-events:none; }
+  .layer-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:7px 16px;
+               border-bottom:1px solid var(--line-soft); font-size:11px; color:var(--muted-2); }
+  .layer-bar .kind-toggle { padding:3px 9px; font-size:11px; }
+  .conf { font:600 10.5px var(--mono); padding:1px 7px; border-radius:10px; border:1px solid var(--border-2); }
+  .conf.high { color:var(--green); border-color:var(--green-line); background:var(--green-bg); }
+  .conf.medium { color:var(--amber-text); }
+  .conf.low { color:var(--muted-3); }
   .edit-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:10px 16px; background:#f2f8f2; border-bottom:1px solid var(--green-line); }
 </style>
 </head>
@@ -36,12 +61,26 @@
 
   <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:20px; flex-wrap:wrap; margin:6px 0 18px;">
     <div>
-      <h1 class="h1" id="d-title">Scan Detail</h1>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <h1 class="h1" id="d-title">Scan Detail</h1>
+        <button type="button" id="d-rename" class="btn-quiet" style="padding:4px 10px; font-size:12px;"
+                title="Give this scan a name of your own">&#9998; Rename</button>
+      </div>
+      <form id="d-rename-form" style="display:none; align-items:center; gap:8px; margin:6px 0 4px;">
+        <input class="input" id="d-rename-input" maxlength="80" style="width:min(420px, 60vw);"
+               aria-label="Run name" placeholder="e.g. Canmore Creek - north block">
+        <button type="submit" class="btn btn-primary" style="padding:7px 14px;">Save name</button>
+        <button type="button" class="btn-quiet" id="d-rename-cancel" style="padding:7px 12px;">Cancel</button>
+        <span style="font-size:11px; color:var(--muted-3);">empty = name from capture time</span>
+      </form>
       <p class="sub" id="d-sub"></p>
+      <p class="sub" id="d-when" style="margin-top:2px; font-size:12px;"></p>
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:11px;" id="d-chips"></div>
     </div>
     <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
       <div style="display:flex; gap:10px;">
+        <button id="d-redetect" class="btn btn-outline" style="display:none;"
+                title="Run the current detector over this scan's original photos, as a new scan">&#8635; Re-detect</button>
         <button id="d-edit" class="btn btn-outline">✎ Review boxes</button>
         <button id="d-upload" class="btn btn-outline" style="display:none;">☁ Sync to cloud</button>
         <button id="d-report" class="btn btn-primary">
@@ -81,23 +120,32 @@
           <div style="display:flex; align-items:center; gap:10px;">
             <button id="mark-reviewed" class="btn-quiet" style="padding:5px 11px; font-size:12px;">&#10003; Mark reviewed</button>
             <div class="view-toggle" id="view-toggle">
-              <button data-v="annotated" class="on">Annotated</button>
+              <button data-v="annotated" class="on" title="The original photo with the boxes drawn over it">Boxes</button>
               <button data-v="original">Original</button>
               <button data-v="gridmap">Grid</button>
             </div>
           </div>
         </div>
 
+        <div class="layer-bar" id="layer-bar">
+          <span style="font-weight:600;">Show</span>
+          <span id="layer-kinds" style="display:inline-flex; gap:6px; flex-wrap:wrap;"></span>
+          <label style="display:inline-flex; align-items:center; gap:5px; margin-left:4px;">
+            <input type="checkbox" id="layer-labels"> labels</label>
+        </div>
+
         <div class="edit-bar" id="edit-bar" style="display:none;">
           <span style="font-size:12px; font-weight:600; color:var(--green);">Review mode</span>
           <select id="label-pick" class="select">
-            <option>Dead Tree</option><option>Flame</option><option>Smoke</option><option>Fallen Log</option>
+            <option>Dead Tree</option><option>Fallen Tree</option><option>Flame</option><option>Smoke</option>
           </select>
           <button id="del-box" class="btn-quiet" style="padding:6px 10px;" disabled>Delete box</button>
-          <span style="font-size:11px; color:var(--muted-2); flex:1;">
-            Drag on the image to add a box · click a box to select · Delete key removes ·
-            what you leave here is what gets confirmed
+          <span style="font-size:11px; color:var(--muted-2); flex:1; min-width:0;">
+            <span class="edit-hint-text">Drag to add a box · click to select · what you leave here is what gets confirmed · </span>
+            <button type="button" id="show-keys" class="btn-link" style="font-size:11px;">
+              <span class="kbd">?</span> shortcuts</button>
           </span>
+          <span class="dirty-note" id="dirty-note"></span>
           <button id="cancel-edit" class="btn-quiet" style="padding:6px 12px;">Cancel</button>
           <button id="save-review" class="btn btn-primary" style="padding:7px 14px; font-size:12px;">Save review → training set</button>
         </div>
@@ -141,7 +189,7 @@
       <details class="card" id="run-details" style="padding:0;">
         <summary style="cursor:pointer; padding:13px 17px; font-size:13px; font-weight:600;
                         display:flex; align-items:center; justify-content:space-between; gap:8px;">
-          <span>Whole run</span>
+          <span>Whole scan</span>
           <span id="run-summary-chip" style="font-weight:400;"></span>
         </summary>
         <div style="padding:0 17px 15px;">
@@ -182,15 +230,86 @@ let boxesByImage = {};   // imageIndex -> [{x1,y1,x2,y2,label}]
 let selBox = -1;
 let drawing = null;
 
+/* ------------------------------------------------- unsaved review work
+   Review is long work - a 100-image flight is ~3,000 boxes - and it used to be
+   one click from loss: any nav link, the Back link, or a stray d/s/r/m/p/e key
+   left the page and dropped everything. Three layers now: every way of leaving
+   asks first (WF_LEAVE_GUARD, console.js); every change is also written to a
+   local draft, so a closed window or a crash can be recovered on reopen; and
+   changes can be undone one step at a time. */
+let DIRTY = false;
+const TOUCHED = new Set();        // image indices whose boxes were changed
+let HISTORY = [], FUTURE = [];    // undo / redo: snapshots of one image's boxes
+const DRAFT_KEY = `wf.reviewDraft.${RUN_ID}`;
+const UNDO_LIMIT = 300;
+
+const cloneBoxes = boxes => boxes.map(b => ({ ...b }));
+
+function remember() {             // call BEFORE changing the current image's boxes
+  HISTORY.push({ i: curImage, boxes: cloneBoxes(initBoxes(curImage)), sel: selBox });
+  if (HISTORY.length > UNDO_LIMIT) HISTORY.shift();
+  FUTURE = [];
+}
+
+function changed() {              // call AFTER changing the current image's boxes
+  DIRTY = true;
+  TOUCHED.add(curImage);
+  saveDraft();
+  updateDirtyNote(); updateEditControls(); drawPreview(); drawDetTable();
+}
+
+function stepHistory(from, to) {
+  if (!from.length) { toast(from === HISTORY ? "Nothing to undo" : "Nothing to redo", 1500); return; }
+  const snap = from.pop();
+  to.push({ i: snap.i, boxes: cloneBoxes(initBoxes(snap.i)), sel: selBox });
+  if (snap.i !== curImage) { curImage = snap.i; resetZoom(); }
+  boxesByImage[snap.i] = snap.boxes;
+  selBox = snap.sel < snap.boxes.length ? snap.sel : -1;
+  DIRTY = true; TOUCHED.add(snap.i); saveDraft();
+  updateDirtyNote(); updateEditControls(); drawPreview(); drawDetTable();
+}
+const undo = () => stepHistory(HISTORY, FUTURE);
+const redo = () => stepHistory(FUTURE, HISTORY);
+
+function saveDraft() {
+  try {
+    const images = {};
+    for (const i of TOUCHED) images[DETAIL.images_detail[i].name] = initBoxes(i);
+    localStorage.setItem(DRAFT_KEY, JSON.stringify({ saved_at: new Date().toISOString(), images }));
+  } catch (e) { /* storage blocked or full: the leave guard still protects navigation */ }
+}
+function readDraft() {
+  try { return JSON.parse(localStorage.getItem(DRAFT_KEY)); } catch (e) { return null; }
+}
+function clearDraft() {
+  try { localStorage.removeItem(DRAFT_KEY); } catch (e) { /* nothing to clear */ }
+}
+function resetDirty() {
+  DIRTY = false; TOUCHED.clear(); HISTORY = []; FUTURE = [];
+  clearDraft(); updateDirtyNote();
+}
+
+function updateDirtyNote() {
+  const n = TOUCHED.size;
+  document.getElementById("dirty-note").textContent =
+    DIRTY ? `Unsaved changes · ${n} image${n === 1 ? "" : "s"}` : "";
+}
+
+window.WF_LEAVE_GUARD = () => DIRTY
+  ? `You have unsaved review changes on ${TOUCHED.size} image${TOUCHED.size === 1 ? "" : "s"}. `
+    + "Leave without saving them? They stay in a local draft you can restore when you come back."
+  : "";
+
 /* Review-editor box colors. These MUST match KIND in console.js and the BGR
    constants in annotate.py — they drifted before (#E53935/#FB8C00 here vs
    #E05555/#F0A500 everywhere else), so the drawn box and the saved annotation
-   disagreed on shade. Driven off KIND now; "Fallen Log" has no KIND entry. */
+   disagreed on shade. Driven off KIND now, every type included - "Fallen Log"
+   used to be a hard-coded purple that no other surface knew about. */
 const LABEL_COLORS = {
   "Dead Tree": KIND.deadtree.color,
+  "Fallen Tree": KIND.fallen.color,
   "Flame": KIND.flame.color,
   "Smoke": KIND.smoke.color,
-  "Fallen Log": "#7C4DFF",
 };
 /* What earned the badge - phrased as "the worst image", because that is what it
    measures. SEV_NOTE is the fallback for runs with no per-image breakdown. */
@@ -208,11 +327,31 @@ const SEV_NOTE = {
 };
 
 /* ---------------------------------------------------------- zoom & pan
-   CSS transform on #stage (image + box overlay together, origin 0 0) — the
-   editor's coordinate math uses getBoundingClientRect, which already includes
-   the transform, so drawing boxes keeps working while zoomed in. */
-let zoom = 1, panX = 0, panY = 0;
+   Zoom is applied as an explicit WIDTH on #stage, not as transform: scale().
+   A transform magnifies the bitmap the browser already rasterised at the fitted
+   size — about 900 px of a 5280 px frame — so at 4x the operator was studying a
+   900 px image blown up four times while the other 4000 px of real detail were
+   never drawn. Setting the width makes the browser re-rasterise from the
+   decoded source instead, and the box overlay is SVG in native image
+   coordinates, so it stays vector-sharp at any zoom.
+
+   Panning stays a transform (it moves pixels, it does not resample them). The
+   editor's coordinate math reads getBoundingClientRect, which reflects both. */
+let zoom = 1, panX = 0, panY = 0, fitW = 0;
 let panning = null;
+
+/* The frame's fitted width at 1x, measured from the browser's own layout so
+   console.css remains the only place that decides how a frame fits its box. */
+function measureFit() {
+  const st = document.getElementById("stage");
+  const img = document.getElementById("stage-img");
+  if (!st || !img) return;
+  st.classList.remove("zoomed");
+  st.style.width = "";
+  fitW = img.getBoundingClientRect().width || 0;
+  applyZoom();
+}
+window.addEventListener("resize", measureFit);
 
 /* Is any of the frame outside the viewing box right now? Panning keys off this
    rather than off `zoom > 1`, so content can never be both hidden and
@@ -229,7 +368,14 @@ function contentOverflows() {
 
 function applyZoom() {
   const st = document.getElementById("stage");
-  if (st) st.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+  if (st) {
+    const scaled = zoom !== 1 && fitW > 0;
+    st.classList.toggle("zoomed", scaled);
+    st.style.width = scaled ? (fitW * zoom) + "px" : "";
+    st.style.transform = `translate(${panX}px, ${panY}px)`;
+  }
+  updateOverlayScale();
+  updateMinimap();
   // Only shown when there is somewhere to go; at 1x on a fitted image it was
   // permanent instructions taking space from the header.
   const hint = document.getElementById("zoom-hint");
@@ -238,6 +384,63 @@ function applyZoom() {
 }
 
 function resetZoom() { zoom = 1; panX = panY = 0; applyZoom(); }
+
+/* Minimap. Zoomed to 6x on a 5280 px frame, the viewer shows a few metres of
+   ground and nothing says where in the frame they are; the minimap shows the
+   whole frame, the boxes on it, and a frame around what is on screen. */
+function minimapSvg(im) {
+  const W = im.width || 1, H = im.height || 1;
+  const rects = shownBoxes(curImage)
+    .filter(b => EDIT || !LAYERS.hidden.has(b.label))
+    .map(b => `<rect x="${b.x1}" y="${b.y1}" width="${Math.max(b.x2 - b.x1, W / 160)}"
+      height="${Math.max(b.y2 - b.y1, H / 160)}" fill="${LABEL_COLORS[b.label] || KIND.deadtree.color}"></rect>`);
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${rects.join("")}</svg>`;
+}
+
+function updateMinimap() {
+  const mm = document.getElementById("minimap"), st = document.getElementById("stage");
+  const box = document.getElementById("preview");
+  if (!mm || !st || !box) return;
+  const show = zoom > 1 || contentOverflows();
+  mm.hidden = !show;
+  if (!show) return;
+  const s = st.getBoundingClientRect(), b = box.getBoundingClientRect();
+  if (!s.width || !s.height) return;
+  const clamp = v => Math.min(1, Math.max(0, v));
+  const x1 = clamp((b.left - s.left) / s.width), x2 = clamp((b.right - s.left) / s.width);
+  const y1 = clamp((b.top - s.top) / s.height), y2 = clamp((b.bottom - s.top) / s.height);
+  Object.assign(mm.querySelector(".mm-view").style, {
+    left: `${x1 * 100}%`, top: `${y1 * 100}%`,
+    width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%`,
+  });
+}
+
+/* Centre the view on the minimap point under the pointer - click to jump,
+   drag to sweep. The events stop here so the viewer underneath neither pans
+   nor (in review) starts drawing a box. */
+function minimapGo(e) {
+  const mm = document.getElementById("minimap"), st = document.getElementById("stage");
+  const box = document.getElementById("preview");
+  const m = mm.getBoundingClientRect(), s = st.getBoundingClientRect(), b = box.getBoundingClientRect();
+  const fx = Math.min(1, Math.max(0, (e.clientX - m.left) / m.width));
+  const fy = Math.min(1, Math.max(0, (e.clientY - m.top) / m.height));
+  panX += (b.left + b.width / 2 - fx * s.width) - s.left;
+  panY += (b.top + b.height / 2 - fy * s.height) - s.top;
+  applyZoom();
+}
+let minimapDrag = false;
+function wireMinimap() {
+  const mm = document.getElementById("minimap");
+  if (!mm) return;
+  mm.addEventListener("pointerdown", e => {
+    e.stopPropagation(); e.preventDefault();
+    minimapDrag = true; mm.setPointerCapture(e.pointerId); minimapGo(e);
+  });
+  mm.addEventListener("pointermove", e => { if (minimapDrag) { e.stopPropagation(); minimapGo(e); } });
+  mm.addEventListener("pointerup", e => { e.stopPropagation(); minimapDrag = false; });
+  for (const type of ["dblclick", "click"]) mm.addEventListener(type, e => e.stopPropagation());
+  mm.addEventListener("wheel", e => { e.preventDefault(); e.stopPropagation(); }, { passive: false });
+}
 
 const previewEl = document.getElementById("preview");
 previewEl.addEventListener("wheel", e => {
@@ -249,10 +452,17 @@ previewEl.addEventListener("wheel", e => {
   if (nz === zoom) return;
   const u = (e.clientX - rect.left) / zoom;  // cursor point in content coords
   const v = (e.clientY - rect.top) / zoom;
-  panX -= u * (nz - zoom);
-  panY -= v * (nz - zoom);
   zoom = nz;
-  if (zoom === 1) { panX = panY = 0; }
+  if (zoom === 1) { panX = panY = 0; applyZoom(); return; }
+  // Keep that point under the cursor by MEASURING where the frame lands, not
+  // by predicting it. #stage is centred in a flex box, so a wider stage also
+  // moves its own left/top edge by half the growth; the old arithmetic assumed
+  // the edge stayed put (true of the transform zoom it was written for) and
+  // every wheel step drifted the view toward the top-right.
+  applyZoom();
+  const now = st.getBoundingClientRect();
+  panX += (e.clientX - u * zoom) - now.left;
+  panY += (e.clientY - v * zoom) - now.top;
   applyZoom();
 }, { passive: false });
 
@@ -278,24 +488,103 @@ previewEl.addEventListener("dblclick", resetZoom);
 function imgKind(im) {
   if ((im.counts || {})["Flame"]) return "flame";
   if ((im.counts || {})["Smoke"]) return "smoke";
+  if ((im.counts || {})["Dead Tree"]) return "deadtree";
+  if ((im.counts || {})["Fallen Tree"]) return "fallen";
   if (Object.values(im.counts || {}).reduce((a, b) => a + b, 0)) return "deadtree";
   return null;
 }
 
 /* ------------------------------------------------------------- edit state */
+/* What an image shows: the reviewer's verdict when there is one, the model's
+   proposals otherwise. The view-mode list used to read raw proposals even on a
+   reviewed run, so boxes deleted in review were still listed. */
+function sourceBoxes(im) {
+  return im.confirmed != null
+    ? im.confirmed.map(c => ({ x1: c.xyxy[0], y1: c.xyxy[1], x2: c.xyxy[2], y2: c.xyxy[3], label: c["class"], score: null }))
+    : (im.detections || []).map(d => ({ x1: d.xyxy[0], y1: d.xyxy[1], x2: d.xyxy[2], y2: d.xyxy[3], label: d.display, score: d.score }));
+}
+
 function initBoxes(i) {
-  if (boxesByImage[i]) return boxesByImage[i];
-  const im = DETAIL.images_detail[i];
-  const src = im.confirmed != null
-    ? im.confirmed.map(c => ({ x1: c.xyxy[0], y1: c.xyxy[1], x2: c.xyxy[2], y2: c.xyxy[3], label: c["class"] }))
-    : (im.detections || []).map(d => ({ x1: d.xyxy[0], y1: d.xyxy[1], x2: d.xyxy[2], y2: d.xyxy[3], label: d.display }));
-  boxesByImage[i] = src;
-  return src;
+  if (!boxesByImage[i]) boxesByImage[i] = sourceBoxes(DETAIL.images_detail[i]);
+  return boxesByImage[i];
+}
+
+/* The boxes on screen right now: the working copy while reviewing, the saved
+   state otherwise. */
+function shownBoxes(i) {
+  return EDIT ? initBoxes(i) : sourceBoxes(DETAIL.images_detail[i]);
+}
+
+/* Which types and whether labels are drawn - a per-viewer preference. */
+const LAYER_KEY = "wf.viewLayers";
+const LAYERS = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAYER_KEY));
+    if (saved) return { hidden: new Set(saved.hidden || []), labels: !!saved.labels };
+  } catch (e) { /* first visit */ }
+  // labels off by default: on a 30-box frame they cover the photo, and the
+  // colours plus the legend above already say the type
+  return { hidden: new Set(), labels: false };
+})();
+function saveLayers() {
+  try { localStorage.setItem(LAYER_KEY, JSON.stringify({ hidden: [...LAYERS.hidden], labels: LAYERS.labels })); }
+  catch (e) { /* storage blocked: the choice just is not remembered */ }
+}
+
+function drawLayerBar() {
+  const bar = document.getElementById("layer-bar");
+  const showBoxes = EDIT || curView === "annotated";
+  bar.style.display = showBoxes ? "" : "none";
+  if (!showBoxes) return;
+  const present = new Set(ALL_IMAGES.flatMap(im => sourceBoxes(im).map(b => b.label)));
+  const labels = Object.keys(LABEL_COLORS).filter(l => present.has(l));
+  // Hiding a type while reviewing would hide boxes that still get saved, so the
+  // type toggles are a viewing aid only.
+  document.getElementById("layer-kinds").innerHTML = EDIT ? "" : labels.map(l => {
+    const on = !LAYERS.hidden.has(l);
+    return `<button type="button" class="kind-toggle${on ? "" : " off"}" data-layer="${esc(l)}" aria-pressed="${on}">
+      ${kindIcon(kindForLabel(l), 11)} ${esc(l)}</button>`;
+  }).join("");
+  document.getElementById("layer-labels").checked = LAYERS.labels;
+}
+document.getElementById("layer-kinds").addEventListener("click", e => {
+  const b = e.target.closest("[data-layer]");
+  if (!b) return;
+  const l = b.dataset.layer;
+  LAYERS.hidden.has(l) ? LAYERS.hidden.delete(l) : LAYERS.hidden.add(l);
+  saveLayers(); drawLayerBar(); drawPreview();
+});
+document.getElementById("layer-labels").addEventListener("change", e => {
+  LAYERS.labels = e.target.checked; saveLayers(); drawPreview();
+  e.target.blur();
+});
+
+/* Box size in metres when the ground resolution is known, pixels otherwise -
+   "[3914, 1316, 4080, 1409]" meant nothing to a forester. */
+function boxSize(b, im) {
+  const w = b.x2 - b.x1, h = b.y2 - b.y1;
+  if (im.gsd_cm) {
+    const m = v => (v * im.gsd_cm / 100).toFixed(v * im.gsd_cm / 100 < 10 ? 1 : 0);
+    return `${m(w)} \u00d7 ${m(h)} m`;
+  }
+  return `${Math.round(w)} \u00d7 ${Math.round(h)} px`;
+}
+
+/* Confidence as a band, the exact figure on hover. The alive/dead classifier
+   reports 1.00 for most of what it keeps, and a column of "100%" claimed a
+   certainty nothing in this pipeline has. */
+function confBand(score) {
+  if (score == null) return '<span class="conf" title="drawn or confirmed by a reviewer">manual</span>';
+  const band = score >= 0.85 ? "high" : score >= 0.6 ? "medium" : "low";
+  return `<span class="conf ${band}" title="model confidence ${(score * 100).toFixed(0)}%">${band}</span>`;
 }
 
 /* ------------------------------------------------------------- preview */
 function imageSrc(im) {
   if (EDIT) return im.original_url;
+  // Boxes view: the clean original with boxes drawn live (see overlaySvg); the
+  // burned-in annotated JPEG is only the fallback for a run without originals.
+  if (curView === "annotated") return im.original_url || im.annotated_url;
   if (curView === "annotated" && DETAIL.reviewed && im.confirmed_annotated_url) return im.confirmed_annotated_url;
   if (curView === "gridmap" && DETAIL.reviewed && im.confirmed_gridmap_url) return im.confirmed_gridmap_url;
   return im[curView + "_url"] || im.annotated_url || im.original_url;
@@ -303,22 +592,34 @@ function imageSrc(im) {
 
 function overlaySvg(im) {
   const W = im.width || 1, H = im.height || 1;
-  const boxes = initBoxes(curImage);
-  const strokePx = Math.max(2.5, W / 400);
-  const fontPx = Math.max(15, W / 70);
+  const boxes = shownBoxes(curImage);
   let inner = "";
   boxes.forEach((b, i) => {
+    if (!EDIT && LAYERS.hidden.has(b.label)) return;
     const c = LABEL_COLORS[b.label] || KIND.deadtree.color;
-    inner += `<rect class="box ${i === selBox ? "sel" : ""}" data-bi="${i}" x="${b.x1}" y="${b.y1}"
-      width="${b.x2 - b.x1}" height="${b.y2 - b.y1}" stroke="${c}" style="stroke-width:${i === selBox ? strokePx * 1.5 : strokePx}"></rect>
-      <text x="${b.x1 + 4}" y="${Math.max(b.y1 - 8, fontPx)}" style="font-size:${fontPx}px">${esc(b.label)}</text>`;
+    inner += `<rect class="box ${EDIT && i === selBox ? "sel" : ""}" data-bi="${i}" x="${b.x1}" y="${b.y1}"
+      width="${b.x2 - b.x1}" height="${b.y2 - b.y1}" stroke="${c}"></rect>`;
+    if (LAYERS.labels || (EDIT && i === selBox)) {
+      // above the box, or inside it when the box touches the top edge
+      inner += `<text x="${b.x1}" y="${b.y1}" dx="0.15em" dy="${b.y1 < H * 0.03 ? "1.1em" : "-0.35em"}">${esc(b.label)}</text>`;
+    }
   });
-  if (drawing && drawing.x2 !== undefined) {
-    inner += `<rect x="${Math.min(drawing.x1, drawing.x2)}" y="${Math.min(drawing.y1, drawing.y2)}"
+  if (EDIT && drawing && drawing.x2 !== undefined) {
+    inner += `<rect class="box" x="${Math.min(drawing.x1, drawing.x2)}" y="${Math.min(drawing.y1, drawing.y2)}"
       width="${Math.abs(drawing.x2 - drawing.x1)}" height="${Math.abs(drawing.y2 - drawing.y1)}"
-      fill="none" stroke="#fff" stroke-dasharray="8 5" style="stroke-width:${strokePx}"></rect>`;
+      stroke="#fff" stroke-dasharray="8 5"></rect>`;
   }
-  return `<svg id="overlay" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${inner}</svg>`;
+  return `<svg id="overlay" class="${EDIT ? "" : "view"}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${inner}</svg>`;
+}
+
+/* Labels stay ~12 px on screen whatever the zoom: their size is set in image
+   units from how wide the frame is drawn right now. */
+function updateOverlayScale() {
+  const ov = document.getElementById("overlay"), img = document.getElementById("stage-img");
+  const im = DETAIL && DETAIL.images_detail[curImage];
+  if (!ov || !img || !im) return;
+  const drawn = img.getBoundingClientRect().width || 1;
+  ov.style.setProperty("--fs", `${(12 * (im.width || 1)) / drawn}px`);
 }
 
 function drawPreview() {
@@ -341,9 +642,24 @@ function drawPreview() {
     ? `<div id="stage" style="position:relative; line-height:0;"
             title="wheel: zoom · drag: pan · double-click: reset">
          <img id="stage-img" src="${esc(url)}" alt="${esc(im.name)}" draggable="false">
-         ${EDIT ? overlaySvg(im) : ""}
+         ${EDIT || (curView === "annotated" && im.original_url) ? overlaySvg(im) : ""}
+       </div>
+       <div id="minimap" class="minimap" hidden title="Click or drag to move the view">
+         <img src="${esc(url)}" alt="" draggable="false">
+         ${EDIT || (curView === "annotated" && im.original_url) ? minimapSvg(im) : ""}
+         <div class="mm-view"></div>
        </div>`
     : `<span class="mono" style="color:#cdd6c0; opacity:.5; font-size:12px; text-align:center; line-height:1.7;">${empty}</span>`;
+  // #stage is rebuilt above, so fitW belongs to an element that no longer
+  // exists; re-measure once the new frame has laid out.
+  const simg = document.getElementById("stage-img");
+  wireMinimap();
+  if (simg) {
+    simg.addEventListener("load", measureFit);
+    if (simg.complete) measureFit();
+  } else {
+    fitW = 0;
+  }
   // File name and index live in the sidebar's "This image" card now.
   document.getElementById("thumbs").innerHTML = ims.map((t, i) => {
     const kind = imgKind(t);
@@ -371,16 +687,23 @@ function drawPreview() {
             </div>`;
   }).join("");
   document.querySelectorAll("#thumbs [data-i]").forEach(el =>
-    el.addEventListener("click", () => {
-      curImage = +el.dataset.i; selBox = -1; drawing = null;
-      resetZoom(); drawPreview(); drawDetTable();
-    }));
+    el.addEventListener("click", () => goToImage(+el.dataset.i)));
+  const sel = document.querySelector("#thumbs .thumb-wrap.sel");
+  if (sel) sel.scrollIntoView({ block: "nearest", inline: "nearest" });
   applyZoom();  // innerHTML replaced the stage — restore the current transform
+  drawLayerBar();
   if (EDIT) wireOverlay();
   drawReviewControls();
   // Hooked here rather than at every call site: this already runs on every
   // image change, so the sidebar cannot fall out of step with the viewer.
   drawImagePanel();
+}
+
+function goToImage(i) {
+  const n = DETAIL.images_detail.length;
+  if (!n || i < 0 || i >= n || i === curImage) return;
+  curImage = i; selBox = -1; drawing = null;
+  resetZoom(); drawPreview(); drawDetTable();
 }
 
 /* Per-image review check — an explicit operator action, persisted server-side. */
@@ -401,11 +724,14 @@ function drawReviewControls() {
   btn.style.borderColor = on ? "var(--green-line)" : "";
 }
 
-document.getElementById("mark-reviewed").addEventListener("click", async () => {
+document.getElementById("mark-reviewed").addEventListener("click", () =>
+  setImageReviewed(!(DETAIL.images_detail[curImage] || {}).reviewed_by_user));
+
+async function setImageReviewed(next) {
   const ims = DETAIL.images_detail;
-  if (!ims.length) return;
+  if (!ims.length || DETAIL.results_only) return false;
   const im = ims[curImage];
-  const next = !im.reviewed_by_user;
+  if (!!im.reviewed_by_user === next) return true;
   const btn = document.getElementById("mark-reviewed");
   btn.disabled = true;
   try {
@@ -415,12 +741,14 @@ document.getElementById("mark-reviewed").addEventListener("click", async () => {
     });
     im.reviewed_by_user = next;   // local update — no full reload
     drawPreview();
+    return true;
   } catch (e) {
     toast("Could not update review state: " + e.message, 6000);
+    return false;
   } finally {
     btn.disabled = false;
   }
-});
+}
 
 /* ------------------------------------------------------------- editor wiring */
 function svgPoint(svg, ev) {
@@ -458,8 +786,12 @@ function wireOverlay() {
                   x2: Math.min(im.width, Math.max(drawing.x1, drawing.x2)), y2: Math.min(im.height, Math.max(drawing.y1, drawing.y2)),
                   label: document.getElementById("label-pick").value };
       if (b.x2 - b.x1 > 12 && b.y2 - b.y1 > 12) {
+        remember();
         initBoxes(curImage).push(b);
         selBox = initBoxes(curImage).length - 1;
+        drawing = null;
+        changed();
+        return;
       }
     } else if (drawing) {
       selBox = -1; // plain click on empty space deselects
@@ -473,33 +805,93 @@ function updateEditControls() {
   document.getElementById("del-box").disabled = selBox < 0;
 }
 
-document.addEventListener("keydown", ev => {
+function deleteSelected() {
   if (!EDIT || selBox < 0) return;
-  if (ev.key === "Delete" || ev.key === "Backspace") {
-    initBoxes(curImage).splice(selBox, 1);
-    selBox = -1;
-    updateEditControls(); drawPreview(); drawDetTable();
-  } else if (ev.key === "Escape") {
-    selBox = -1; drawPreview();
-  }
-});
-
-document.getElementById("del-box").addEventListener("click", () => {
-  if (selBox < 0) return;
+  remember();
   initBoxes(curImage).splice(selBox, 1);
   selBox = -1;
-  updateEditControls(); drawPreview(); drawDetTable();
+  changed();
+}
+
+function setLabel(label) {
+  const pick = document.getElementById("label-pick");
+  pick.value = label;
+  if (EDIT && selBox >= 0 && initBoxes(curImage)[selBox].label !== label) {
+    remember();
+    initBoxes(curImage)[selBox].label = label;
+    changed();
+  }
+}
+
+function selectNextBox(step) {
+  const n = initBoxes(curImage).length;
+  if (!n) return;
+  focusDetection(((selBox < 0 ? (step > 0 ? -1 : 0) : selBox) + step + n) % n);
+}
+
+/* Review is keyboard-first: a flight is thousands of boxes, and every one used
+   to need the mouse. Digits and arrows only - letters belong to the page nav,
+   which is switched off while reviewing. */
+const LABEL_KEYS = ["Dead Tree", "Fallen Tree", "Flame", "Smoke"];   // 1-4, the dropdown order
+
+window.WF_PAGE_SHORTCUTS = [
+  { title: "This scan", keys: [
+    ["&larr; &rarr;", "Previous / next image"],
+    ["Enter", "Mark this image reviewed and go to the next"],
+    ["Esc", "Deselect, then reset the zoom"],
+  ] },
+  { title: "While reviewing boxes", keys: [
+    ["1 2 3 4", "Label: Dead Tree, Fallen Tree, Flame, Smoke (selected box, and new boxes)"],
+    ["Tab / Shift+Tab", "Select the next / previous box and zoom to it"],
+    ["Delete", "Delete the selected box"],
+    ["Ctrl+Z / Ctrl+Shift+Z", "Undo / redo (Cmd on a Mac)"],
+    ["Ctrl+S", "Save the review"],
+  ] },
+];
+document.getElementById("show-keys").addEventListener("click", wfShowShortcuts);
+
+document.addEventListener("keydown", ev => {
+  if (!DETAIL || document.querySelector(".wf-modal-back")) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+  const mod = ev.ctrlKey || ev.metaKey;
+  const key = ev.key;
+  const handled = () => ev.preventDefault();
+
+  if (mod && key.toLowerCase() === "z" && EDIT) { handled(); ev.shiftKey ? redo() : undo(); return; }
+  if (mod && key.toLowerCase() === "y" && EDIT) { handled(); redo(); return; }
+  if (mod && key.toLowerCase() === "s" && EDIT) { handled(); document.getElementById("save-review").click(); return; }
+  if (mod || ev.altKey) return;
+
+  if (key === "ArrowLeft") { handled(); goToImage(curImage - 1); return; }
+  if (key === "ArrowRight") { handled(); goToImage(curImage + 1); return; }
+  if (key === "Enter") {
+    handled();
+    setImageReviewed(true).then(ok => { if (ok) goToImage(curImage + 1); });
+    return;
+  }
+  if (key === "Escape") {
+    if (selBox >= 0) { selBox = -1; updateEditControls(); drawPreview(); }
+    else resetZoom();
+    return;
+  }
+  if (!EDIT) return;
+  if (key === "Delete" || key === "Backspace") { handled(); deleteSelected(); return; }
+  if (key === "Tab") { handled(); selectNextBox(ev.shiftKey ? -1 : 1); return; }
+  const n = "1234".indexOf(key);
+  if (n >= 0) { handled(); setLabel(LABEL_KEYS[n]); }
 });
 
-document.getElementById("label-pick").addEventListener("change", () => {
-  if (EDIT && selBox >= 0) {
-    initBoxes(curImage)[selBox].label = document.getElementById("label-pick").value;
-    drawPreview(); drawDetTable();
-  }
+document.getElementById("del-box").addEventListener("click", deleteSelected);
+
+document.getElementById("label-pick").addEventListener("change", e => {
+  setLabel(e.target.value);
+  e.target.blur();   // or the arrow keys would keep changing the dropdown
 });
 
 function setEdit(on) {
   EDIT = on;
+  window.WF_SUPPRESS_NAV_KEYS = on;
   selBox = -1; drawing = null;
   document.getElementById("edit-bar").style.display = on ? "" : "none";
   document.getElementById("d-edit").textContent = on ? "✎ Reviewing…" : "✎ Review boxes";
@@ -509,7 +901,38 @@ function setEdit(on) {
 }
 
 document.getElementById("d-edit").addEventListener("click", () => setEdit(!EDIT));
-document.getElementById("cancel-edit").addEventListener("click", () => { boxesByImage = {}; setEdit(false); });
+
+document.getElementById("d-redetect").addEventListener("click", async e => {
+  const btn = e.currentTarget;
+  const go = await wfConfirm(
+    `Run the current detector over the ${plural(DETAIL.images, "original photo")} again? `
+    + "The result is a NEW scan; this one and its review are kept as they are.",
+    { ok: "Re-detect" });
+  if (!go) return;
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/scans/${encodeURIComponent(DETAIL.id)}/redetect`, { method: "POST" });
+    toast(`Re-detecting ${plural(res.images, "image")}`
+      + (res.missing ? ` (${res.missing} no longer on disk)` : "") + " \u2014 progress is on the Scans page");
+    wfNavigate("/scans");
+  } catch (err) {
+    toast("Could not re-detect: " + err.message, 8000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+document.getElementById("cancel-edit").addEventListener("click", async () => {
+  if (DIRTY) {
+    const n = TOUCHED.size;
+    const discard = await wfConfirm(
+      `Discard your changes on ${n} image${n === 1 ? "" : "s"}? This cannot be undone.`,
+      { ok: "Discard changes", cancel: "Keep editing", danger: true });
+    if (!discard) return;
+  }
+  boxesByImage = {};
+  resetDirty();
+  setEdit(false);
+});
 
 document.getElementById("save-review").addEventListener("click", async () => {
   const btn = document.getElementById("save-review");
@@ -525,7 +948,9 @@ document.getElementById("save-review").addEventListener("click", async () => {
       body: JSON.stringify({ labels: payload }),
     });
     DETAIL = res.detail;
+    ALL_IMAGES = res.detail.images_detail;
     boxesByImage = {};
+    resetDirty();
     setEdit(false);
     draw();
     toast(`Saved ${res.saved} confirmed box${res.saved === 1 ? "" : "es"} — added to the training set (labels.json).`);
@@ -581,7 +1006,7 @@ function drawImagePanel() {
     + kv("Detections", total)
     + kv("GPS", im.gps ? fmtCoord(im.gps[0], im.gps[1]) : "not embedded")
     + (im.altitude != null ? kv("Altitude", `${Number(im.altitude).toFixed(1)} m`) : "")
-    + (im.timestamp ? kv("Captured", im.timestamp) : "")
+    + (im.timestamp ? kv("Captured", fmtExif(im.timestamp)) : "")
     + (im.confirmed ? kv("Confirmed boxes", im.confirmed.length) : "");
 }
 
@@ -589,9 +1014,12 @@ function drawImagePanel() {
 function imageSeverity(counts) {
   if (counts["Flame"]) return "high";
   const dead = counts["Dead Tree"] || 0;
+  const fallen = counts["Fallen Tree"] || 0;
   const t = DETAIL.severity_thresholds || {};
-  if (dead >= (t.high ?? 80)) return "high";
-  if (counts["Smoke"] || dead >= (t.medium ?? 45)) return "medium";
+  // Same rule as data.display_severity: a 0 threshold leaves fallen ungraded.
+  const fallenHit = thr => thr > 0 && fallen >= thr;
+  if (dead >= (t.high ?? 39) || fallenHit(t.fallen_high ?? 46)) return "high";
+  if (counts["Smoke"] || dead >= (t.medium ?? 13) || fallenHit(t.fallen_medium ?? 7)) return "medium";
   return Object.values(counts).some(v => v) ? "low" : null;
 }
 
@@ -600,15 +1028,10 @@ function drawDetTable() {
   const ims = DETAIL.images_detail;
   const color = l => LABEL_COLORS[l] || "#d4af37";
   let rows, title;
-  if (EDIT) {
-    title = "Boxes in this image (unsaved)";
-    rows = (ims.length ? initBoxes(curImage) : []).map(b =>
-      ({ label: b.label, xyxy: [b.x1, b.y1, b.x2, b.y2], score: null }));
-  } else {
-    title = "Detections in this image";
-    rows = (ims.length ? (ims[curImage].detections || []) : []).map(d =>
-      ({ label: d.display, xyxy: d.xyxy || [], score: d.score }));
-  }
+  const im = ims[curImage];
+  title = EDIT ? "Boxes in this image (unsaved)"
+        : im && im.confirmed != null ? "Confirmed in this image" : "Detections in this image";
+  rows = ims.length ? shownBoxes(curImage) : [];
   document.getElementById("det-table-title").textContent = title;
   document.getElementById("det-count").textContent =
     `${rows.length} box${rows.length === 1 ? "" : "es"} · click a row to locate it`;
@@ -619,8 +1042,8 @@ function drawDetTable() {
         <span style="display:inline-flex; align-items:center; gap:8px;">
           <span style="width:9px; height:9px; border-radius:2px; background:${color(r.label)};"></span>${esc(r.label)}
         </span>
-        <span class="mono" style="color:var(--muted-2);">[${r.xyxy.map(v => Math.round(v)).join(", ")}]</span>
-        <span class="mono" style="font-weight:600;">${r.score != null ? (r.score * 100).toFixed(0) + "%" : "manual"}</span>
+        <span class="mono" style="color:var(--muted-2);">${boxSize(r, im)}</span>
+        ${confBand(r.score)}
       </div>`).join("")}</div>`
     : '<div class="empty" style="padding:20px;">No boxes in this image.</div>';
   document.querySelectorAll("#det-table [data-di]").forEach(el =>
@@ -633,12 +1056,10 @@ function focusDetection(di) {
   const ims = DETAIL.images_detail;
   if (!ims.length) return;
   const im = ims[curImage];
-  const rows = EDIT
-    ? initBoxes(curImage)
-    : (im.detections || []).map(d => ({ x1: d.xyxy[0], y1: d.xyxy[1], x2: d.xyxy[2], y2: d.xyxy[3] }));
-  const b = rows[di];
+  const b = shownBoxes(curImage)[di];
   if (!b) return;
   if (EDIT) { selBox = di; updateEditControls(); }
+  else if (curView !== "annotated") { curView = "annotated"; syncViewToggle(); }   // the box must be visible
   resetZoom();
   drawPreview();
   setTimeout(() => {  // not rAF: fires even when the tab is backgrounded
@@ -677,7 +1098,7 @@ function drawSummary() {
         <span style="width:9px; height:9px; border-radius:2px; background:${color(k)};"></span>${esc(k)} detections</span>
       <span class="mono" style="font-size:15px; font-weight:600;">${v}</span>
     </div>`).join("");
-  if (!rows) rows = '<div style="font-size:12px; color:var(--muted-3);">No detections in this run.</div>';
+  if (!rows) rows = '<div style="font-size:12px; color:var(--muted-3);">No detections in this scan.</div>';
   if (DETAIL.avg_confidence != null && !DETAIL.reviewed) {
     rows += `
       <div style="height:1px; background:var(--line);"></div>
@@ -722,14 +1143,29 @@ function drawSession() {
 }
 
 function draw() {
-  document.getElementById("d-title").textContent = `Scan Detail — ${DETAIL.date} · ${DETAIL.time}`;
+  // The flight's name, not "Scan Detail - <when the analysis ran>": the analysis
+  // date can be a year after the flight, and the run id says nothing to a crew.
+  document.getElementById("d-title").textContent = DETAIL.title || DETAIL.id;
+  document.title = `${DETAIL.title || DETAIL.id} \u2014 Wildfire Console`;
   document.getElementById("d-sub").textContent =
-    `${DETAIL.images} image${DETAIL.images === 1 ? "" : "s"} · ${countsLine(DETAIL.detections_by_type)}`;
+    `${plural(DETAIL.images, "image")} · ${countsLine(DETAIL.detections_by_type)}`;
+  const flown = DETAIL.flown_date
+    ? `Flown ${DETAIL.flown_date}${DETAIL.flown_time ? " · " + DETAIL.flown_time : ""}`
+    : "Capture time not in the photos' EXIF";
+  document.getElementById("d-when").textContent = `${flown} — analysed ${DETAIL.analysed}`;
   const chips = [`<span class="chip mono">${esc(DETAIL.id)}</span>`];
   if (DETAIL.drone) chips.push(`<span class="chip">Drone: ${esc(DETAIL.drone)}</span>`);
   if (DETAIL.reviewed) chips.push('<span class="chip" style="color:var(--green); border-color:var(--green-line);">Reviewed</span>');
   const sev = DETAIL.severity || "none";
   chips.push(`<span class="badge ${sev}" style="font-size:11px; padding:3px 9px;">${sev === "none" ? "NO DETECTIONS" : SEV[sev].label.toUpperCase() + " SEVERITY"}</span>`);
+  if (DETAIL.detector_stale) chips.push(staleChip(DETAIL).replace('class="badge stale"',
+    'class="badge stale" style="font-size:11px; padding:3px 9px;"'));
+  // Offered on any scan whose photos are still where they were, but only
+  // pressed on the operator's eye for stale ones - a fresh run re-detected
+  // gives the same answer.
+  const redetect = document.getElementById("d-redetect");
+  redetect.style.display = DETAIL.can_redetect && !DETAIL.results_only ? "" : "none";
+  redetect.className = DETAIL.detector_stale ? "btn btn-primary" : "btn btn-outline";
   if (DETAIL.results_only) {
     const from = (DETAIL.synced_from || {}).machine || "another machine";
     chips.push(`<span class="chip" title="Only the findings were synced — the photos stay on the machine that flew the mission.">☁ Results only · from ${esc(from)}</span>`);
@@ -768,10 +1204,41 @@ function draw() {
   drawPreview(); drawDetTable(); drawSummary(); drawSession();
 }
 
+/* Rename: a run's title is the operator's to set. Empty goes back to the name
+   built from capture time. */
+const renameForm = document.getElementById("d-rename-form");
+const renameInput = document.getElementById("d-rename-input");
+document.getElementById("d-rename").addEventListener("click", () => {
+  renameForm.style.display = "flex";
+  renameInput.value = DETAIL.title_custom ? DETAIL.title : "";
+  renameInput.placeholder = DETAIL.title || "";
+  renameInput.focus();
+});
+document.getElementById("d-rename-cancel").addEventListener("click", () => { renameForm.style.display = "none"; });
+renameInput.addEventListener("keydown", e => { if (e.key === "Escape") renameForm.style.display = "none"; });
+renameForm.addEventListener("submit", async e => {
+  e.preventDefault();
+  try {
+    const res = await api(`/api/scans/${encodeURIComponent(RUN_ID)}/title`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: renameInput.value }),
+    });
+    DETAIL.title = res.title; DETAIL.title_custom = res.title_custom;
+    renameForm.style.display = "none";
+    draw();
+    toast(res.title_custom ? "Run renamed." : "Name reset to the capture time.");
+  } catch (err) {
+    toast("Could not rename: " + err.message, 6000);
+  }
+});
+
+function syncViewToggle() {
+  document.querySelectorAll("#view-toggle button").forEach(x => x.classList.toggle("on", x.dataset.v === curView));
+}
 document.getElementById("view-toggle").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
   curView = b.dataset.v;
-  document.querySelectorAll("#view-toggle button").forEach(x => x.classList.toggle("on", x === b));
+  syncViewToggle();
   drawPreview();
 });
 
@@ -871,8 +1338,8 @@ function applyImageFilter() {
   banner.style.display = "flex";
   document.getElementById("filter-text").innerHTML = hit.length
     ? `Showing <b>${hit.length}</b> image${hit.length === 1 ? "" : "s"} from `
-      + `<b>${esc(FILTER_LABEL)}</b> &mdash; ${ALL_IMAGES.length} in the full run.`
-    : `None of ${esc(FILTER_LABEL)}'s images are in this run; showing all ${ALL_IMAGES.length}.`;
+      + `<b>${esc(FILTER_LABEL)}</b> &mdash; ${ALL_IMAGES.length} in the full scan.`
+    : `None of ${esc(FILTER_LABEL)}'s images are in this scan; showing all ${ALL_IMAGES.length}.`;
   // Review edits the whole run's labels, so it cannot run on a subset.
   document.getElementById("d-edit").disabled = hit.length > 0;
 }
@@ -884,12 +1351,53 @@ document.getElementById("filter-clear").addEventListener("click", () => {
   draw();
 });
 
+/* A draft left by a closed window, a crash or "Leave without saving" is offered
+   back - never applied silently, because the run may have been reviewed since. */
+function offerDraft() {
+  const draft = readDraft();
+  if (!draft || !draft.images || DETAIL.results_only) return;
+  const index = new Map(ALL_IMAGES.map((im, i) => [im.name, i]));
+  const usable = Object.entries(draft.images).filter(([name]) => index.has(name));
+  if (!usable.length) { clearDraft(); return; }
+  const when = new Date(draft.saved_at);
+  const bar = document.createElement("div");
+  bar.className = "card";
+  bar.style.cssText = "display:flex; align-items:center; gap:12px; padding:10px 16px; margin-bottom:14px;"
+    + "border-color:var(--amber); background:#fff8e6;";
+  bar.innerHTML = `<span style="font-size:13px; flex:1;">Unsaved review changes on <b>${usable.length}</b>
+      image${usable.length === 1 ? "" : "s"} from ${esc(when.toLocaleString())} were found on this computer.</span>
+    <button type="button" class="btn-quiet" data-a="discard">Discard</button>
+    <button type="button" class="btn btn-primary" data-a="restore">Restore and continue</button>`;
+  bar.addEventListener("click", async e => {
+    const b = e.target.closest("[data-a]");
+    if (!b) return;
+    if (b.dataset.a === "discard") {
+      if (!await wfConfirm("Discard the saved draft? This cannot be undone.",
+                           { ok: "Discard draft", cancel: "Keep it", danger: true })) return;
+      clearDraft(); bar.remove(); return;
+    }
+    if (IMAGE_FILTER.length && !FILTER_CLEARED) { FILTER_CLEARED = true; applyImageFilter(); }
+    for (const [name, boxes] of usable) {
+      boxesByImage[index.get(name)] = cloneBoxes(boxes);
+      TOUCHED.add(index.get(name));
+    }
+    DIRTY = true;
+    bar.remove();
+    setEdit(true);
+    updateDirtyNote();
+    toast("Draft restored - save to keep it.");
+  });
+  const grid = document.getElementById("filter-banner");
+  grid.parentNode.insertBefore(bar, grid);
+}
+
 api(`/api/scans/${encodeURIComponent(RUN_ID)}`)
   .then(d => {
     DETAIL = d;
     ALL_IMAGES = d.images_detail;
     applyImageFilter();
     draw();
+    offerDraft();
   })
   .catch(e => {
     document.getElementById("d-title").textContent = "Scan not found";
